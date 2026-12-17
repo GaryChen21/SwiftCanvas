@@ -29,6 +29,7 @@ import {
   resetWarnings,
   runStatements,
   swiftDescription,
+  swiftEquals,
   truthy,
   unbox,
   type BindingVal,
@@ -38,7 +39,7 @@ import {
   type Value,
 } from "./evaluator.ts";
 import type { Diagnostic } from "./lexer.ts";
-import { parseProgram, parseViewItems, type Parser } from "./parser.ts";
+import { parseProgram, parseStatements, parseViewItems, type Parser } from "./parser.ts";
 
 /* ────────────────────────────── Rendered tree ────────────────────────────── */
 
@@ -49,6 +50,8 @@ export interface RModifier {
   children?: RNode[];
   /** Statement closure bound to this modifier (onTapGesture / onAppear / …). */
   action?: () => void;
+  /** Change handler for `.onChange(of:)` receiving `(oldValue, newValue)`. */
+  onChangeAction?: (oldValue: Value, newValue: Value) => void;
   /** Two-way binding (text fields, toggles, sliders, sheets, …). */
   binding?: BindingVal;
   /** Evaluated value for `.tag(...)` and similar. */
@@ -100,6 +103,7 @@ export interface Screen {
   toolbar: RNode[];
   isRoot: boolean;
   modals: ModalSpec[];
+  colorScheme?: "light" | "dark";
 }
 
 /* ────────────────────────────── Instances ────────────────────────────── */
@@ -188,12 +192,40 @@ export class PreviewRuntime implements EvalHost {
   private renderStamp = 0;
   private warned = new Set<string>();
   private renderModals: ModalSpec[] = [];
+  private sourceText = "";
+  private pendingBump = false;
+  private building = false;
 
-  constructor(program: ReturnType<typeof parseProgram>) {
+  constructor(program: ReturnType<typeof parseProgram>, sourceText = "") {
     this.program = program;
+    this.sourceText = sourceText;
     this.diagnostics = [...program.diagnostics];
+    resetWarnings();
     const host = this;
     runStatements(program.globals, this.globalEnv, host);
+  }
+
+  private lineForOffset(offset: number): number {
+    if (!this.sourceText || offset <= 0) return 1;
+    let line = 1;
+    const limit = Math.min(offset, this.sourceText.length);
+    for (let i = 0; i < limit; i++) {
+      if (this.sourceText.charCodeAt(i) === 10) line += 1;
+    }
+    return line;
+  }
+
+  private scheduleBump(): void {
+    if (this.building) {
+      if (this.pendingBump) return;
+      this.pendingBump = true;
+      queueMicrotask(() => {
+        this.pendingBump = false;
+        this.bump();
+      });
+      return;
+    }
+    this.bump();
   }
 
   /* ── host interface ── */
@@ -204,10 +236,17 @@ export class PreviewRuntime implements EvalHost {
     this.logHandler?.(message);
   }
 
-  warn(message: string, _start: number, _end: number): void {
+  warn(message: string, start: number, end: number): void {
     if (this.warned.has(message)) return;
     this.warned.add(message);
-    this.diagnostics.push({ severity: "warn", message, start: _start, end: _end, line: 1 });
+    this.diagnostics.push({
+      severity: "warn",
+      message,
+      start,
+      end,
+      line: this.lineForOffset(start),
+    });
+    this.scheduleBump();
   }
 
   bump(): void {
@@ -504,21 +543,27 @@ export class PreviewRuntime implements EvalHost {
   buildScreen(): Screen {
     this.renderStamp += 1;
     this.renderModals = [];
-    const instance = this.currentInstance();
-    const node = this.buildInstanceBody(instance);
-    const nav = extractNavigation(node);
-    const screen: Screen = {
-      node,
-      title: nav.title,
-      titleMode: nav.titleMode,
-      toolbar: nav.toolbar,
-      isRoot: this.stack.length === 0,
-      modals: [],
-    };
-    this.renderModals = collectModals(node);
-    screen.modals = this.renderModals;
-    this.pruneInstances();
-    return screen;
+    this.building = true;
+    try {
+      const instance = this.currentInstance();
+      const node = this.buildInstanceBody(instance);
+      const nav = extractNavigation(node);
+      const screen: Screen = {
+        node,
+        title: nav.title,
+        titleMode: nav.titleMode,
+        toolbar: nav.toolbar,
+        isRoot: this.stack.length === 0,
+        modals: [],
+        colorScheme: extractColorScheme(node),
+      };
+      this.renderModals = collectModals(node);
+      screen.modals = this.renderModals;
+      this.pruneInstances();
+      return screen;
+    } finally {
+      this.building = false;
+    }
   }
 
   private pruneInstances(): void {
@@ -614,14 +659,13 @@ export class PreviewRuntime implements EvalHost {
               const value = evalExpr(pattern, env, this);
               // Range patterns (`case 3..<7:`) compare numerically, exactly as
               // the statement-level switch does.
-              if (isRange(value) && typeof subject === "number") {
-                return value.closed
-                  ? subject >= value.lo && subject <= value.hi
-                  : subject >= value.lo && subject < value.hi;
+              if (isRange(value)) {
+                const n = numOf(subject);
+                if (n !== undefined) {
+                  return value.closed ? n >= value.lo && n <= value.hi : n >= value.lo && n < value.hi;
+                }
               }
-              if (isImplicit(value) && isImplicit(subject)) {
-                return value.path.join(".") === subject.path.join(".");
-              }
+              if (swiftEquals(value, subject)) return true;
               return swiftDescription(value) === swiftDescription(subject);
             });
             if (isMatch) {
@@ -1146,11 +1190,42 @@ export class PreviewRuntime implements EvalHost {
       if (binding && isBinding(binding.value)) result.binding = binding.value;
 
       switch (modifier.name) {
+        case "onChange": {
+          const lastArg = args.length > 0 ? args[args.length - 1].value : undefined;
+          const block = modifier.trailing ?? (isClosure(lastArg) ? lastArg.block : undefined);
+          if (block) {
+            const runWith = (oldVal: Value, newVal: Value) => {
+              const tokens = block.tokens;
+              const childEnv = new Env(env);
+              let bodyTokens = tokens;
+              if (tokens.length >= 2 && tokens[0].k === "ident" && tokens[1].v === "in") {
+                childEnv.declare(tokens[0].v, newVal);
+                bodyTokens = tokens.slice(2);
+              } else if (
+                tokens.length >= 4 &&
+                tokens[0].k === "ident" &&
+                tokens[1].v === "," &&
+                tokens[2].k === "ident" &&
+                tokens[3].v === "in"
+              ) {
+                childEnv.declare(tokens[0].v, oldVal);
+                childEnv.declare(tokens[2].v, newVal);
+                bodyTokens = tokens.slice(4);
+              } else {
+                childEnv.declare("$0", newVal);
+                childEnv.declare("$1", newVal);
+              }
+              runStatements(parseStatements(bodyTokens, []), childEnv, this);
+            };
+            result.onChangeAction = runWith;
+            result.action = () => runWith(undefined, undefined);
+          }
+          break;
+        }
         case "onAppear":
         case "onDisappear":
         case "onTapGesture":
         case "onLongPressGesture":
-        case "onChange":
         case "task":
         case "onSubmit":
         case "simultaneousGesture": {
@@ -1245,6 +1320,7 @@ export class PreviewRuntime implements EvalHost {
     if (this.warned.has(key)) return;
     this.warned.add(key);
     this.diagnostics.push({ severity: "warn", message, start: 0, end: 0, line: 1 });
+    this.scheduleBump();
   }
 }
 
@@ -1556,16 +1632,52 @@ function sheetDetents(content: RNode): number[] {
   return found;
 }
 
+function extractColorScheme(node: RNode): "light" | "dark" | undefined {
+  let scheme: "light" | "dark" | undefined;
+  const visit = (current: RNode, depth: number): void => {
+    for (const modifier of current.modifiers) {
+      if (modifier.name !== "preferredColorScheme" && modifier.name !== "colorScheme") continue;
+      const arg = modifier.args[0]?.value;
+      if (isImplicit(arg)) {
+        const last = arg.path[arg.path.length - 1];
+        if (last === "dark" || last === "light") scheme = last;
+      }
+    }
+    if (depth >= 2 || scheme) return;
+    for (const child of current.children) visit(child, depth + 1);
+  };
+  visit(node, 0);
+  return scheme;
+}
+
 /* ────────────────────────────── Public entry ────────────────────────────── */
 
-export function interpret(source: string): InterpretResult {
+export function interpret(source: string, extraSources: string[] = []): InterpretResult {
   let runtime: PreviewRuntime;
 
   try {
     const program = parseProgram(source);
-    runtime = new PreviewRuntime(program);
+    // Merge declarations from companion Swift files in the project without
+    // overriding definitions or entry point from the active file.
+    for (const extra of extraSources) {
+      if (!extra || extra === source) continue;
+      try {
+        const companion = parseProgram(extra);
+        for (const [name, decl] of companion.structs) {
+          if (!program.structs.has(name)) {
+            program.structs.set(name, decl);
+          }
+        }
+        if (companion.globals.length > 0) {
+          program.globals.unshift(...companion.globals);
+        }
+      } catch {
+        // Companion file parse issues should not block previewing the active file.
+      }
+    }
+    runtime = new PreviewRuntime(program, source);
   } catch (err) {
-    runtime = new PreviewRuntime(parseProgram(""));
+    runtime = new PreviewRuntime(parseProgram(""), source);
     runtime.diagnostics.push({
       severity: "error",
       message: `Preview runtime error: ${err instanceof Error ? err.message : String(err)}`,

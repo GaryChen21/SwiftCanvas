@@ -3,6 +3,7 @@ import {
   DEFAULT_EXPANDED_FOLDERS,
   DEFAULT_SELECTED_FILE,
   PROJECT_TREE,
+  type ProjectFileKind,
   type ProjectNode,
 } from "../data/projectTree";
 import {
@@ -29,15 +30,18 @@ export interface ProjectState {
   expandedIds: ReadonlySet<string>;
   selectedNodeId: string;
   activeFileId: string;
+  openTabIds: readonly string[];
   activeFile: ProjectNode | null;
   activeFilePath: ProjectNode[];
   toggleFolder: (id: string) => void;
   collapseAll: () => void;
   selectNode: (node: ProjectNode) => void;
+  closeTab: (id: string) => void;
   addNode: (kind: CreateNodeKind, referenceId: string) => CreatedNode | null;
   renameNode: (id: string, name: string) => void;
   deleteNode: (id: string) => void;
   updateFileContent: (id: string, content: string) => void;
+  resetProject: () => void;
 }
 
 const NEW_SWIFT_FILE = `import SwiftUI
@@ -79,17 +83,66 @@ function uniqueChildName(
   return name;
 }
 
+const STORAGE_KEY = "swiftcanvas.project.v1";
+
+function fileKindForName(name: string): ProjectFileKind {
+  const lower = name.toLowerCase();
+  if (lower.endsWith(".swift")) return "swift";
+  if (lower.endsWith(".json")) return "json";
+  if (lower.endsWith(".plist") || lower.endsWith(".xml")) return "plist";
+  if (lower.endsWith(".xcassets") || lower.endsWith(".colorset") || lower.endsWith(".appiconset")) return "asset";
+  return "generic";
+}
+
+function loadSavedTree(): ProjectNode {
+  try {
+    const raw = window.localStorage.getItem(STORAGE_KEY);
+    if (!raw) return PROJECT_TREE;
+    const parsed = JSON.parse(raw) as ProjectNode;
+    if (parsed && parsed.id === "root" && parsed.kind === "folder" && Array.isArray(parsed.children)) {
+      return parsed;
+    }
+  } catch {
+    // Ignore storage read/parse errors and fall back to default template.
+  }
+  return PROJECT_TREE;
+}
+
 /**
- * Owns the mutable Xcode project: nested tree, folder expansion, selection and
- * the active editor file. All tree updates are immutable.
+ * Owns the mutable Xcode project: nested tree, folder expansion, selection,
+ * open editor tabs, and the active editor file. All tree updates are immutable
+ * and persisted to localStorage.
  */
 export function useProject(): ProjectState {
-  const [tree, setTree] = React.useState<ProjectNode>(PROJECT_TREE);
+  const [tree, setTree] = React.useState<ProjectNode>(loadSavedTree);
   const [expandedIds, setExpandedIds] = React.useState<Set<string>>(
     () => new Set(DEFAULT_EXPANDED_FOLDERS),
   );
-  const [selectedNodeId, setSelectedNodeId] = React.useState(DEFAULT_SELECTED_FILE);
-  const [activeFileId, setActiveFileId] = React.useState(DEFAULT_SELECTED_FILE);
+  const [selectedNodeId, setSelectedNodeId] = React.useState(() => {
+    const initial = loadSavedTree();
+    return findNode(initial, DEFAULT_SELECTED_FILE) ? DEFAULT_SELECTED_FILE : (firstFileId(initial) ?? initial.id);
+  });
+  const [activeFileId, setActiveFileId] = React.useState(() => {
+    const initial = loadSavedTree();
+    return findNode(initial, DEFAULT_SELECTED_FILE) ? DEFAULT_SELECTED_FILE : (firstFileId(initial) ?? "");
+  });
+  const [openTabIds, setOpenTabIds] = React.useState<string[]>(() => {
+    const initial = loadSavedTree();
+    const first = findNode(initial, DEFAULT_SELECTED_FILE) ? DEFAULT_SELECTED_FILE : firstFileId(initial);
+    return first ? [first] : [];
+  });
+
+  // Debounced persistence to localStorage.
+  React.useEffect(() => {
+    const timer = window.setTimeout(() => {
+      try {
+        window.localStorage.setItem(STORAGE_KEY, JSON.stringify(tree));
+      } catch {
+        // Ignore quota or privacy-mode storage errors.
+      }
+    }, 400);
+    return () => window.clearTimeout(timer);
+  }, [tree]);
 
   const toggleFolder = React.useCallback((id: string) => {
     setExpandedIds((previous) => {
@@ -104,10 +157,47 @@ export function useProject(): ProjectState {
     setExpandedIds(new Set(["root"]));
   }, []);
 
-  const selectNode = React.useCallback((node: ProjectNode) => {
-    setSelectedNodeId(node.id);
-    if (node.kind === "file") setActiveFileId(node.id);
-  }, []);
+  const selectNode = React.useCallback(
+    (node: ProjectNode) => {
+      setSelectedNodeId(node.id);
+      if (node.kind === "file") {
+        setActiveFileId(node.id);
+        setOpenTabIds((prev) => (prev.includes(node.id) ? prev : [...prev, node.id]));
+        const path = findNodePath(tree, node.id);
+        if (path.length > 1) {
+          setExpandedIds((prev) => {
+            let changed = false;
+            const next = new Set(prev);
+            for (const ancestor of path.slice(0, -1)) {
+              if (!next.has(ancestor.id)) {
+                next.add(ancestor.id);
+                changed = true;
+              }
+            }
+            return changed ? next : prev;
+          });
+        }
+      }
+    },
+    [tree],
+  );
+
+  const closeTab = React.useCallback(
+    (id: string) => {
+      setOpenTabIds((prev) => {
+        const index = prev.indexOf(id);
+        if (index === -1) return prev;
+        const next = prev.filter((tabId) => tabId !== id);
+        if (id === activeFileId) {
+          const fallback = next[Math.min(index, next.length - 1)] ?? "";
+          setActiveFileId(fallback);
+          if (fallback) setSelectedNodeId(fallback);
+        }
+        return next;
+      });
+    },
+    [activeFileId],
+  );
 
   const addNode = React.useCallback(
     (kind: CreateNodeKind, referenceId: string): CreatedNode | null => {
@@ -140,7 +230,10 @@ export function useProject(): ProjectState {
       setTree((previous) => insertChild(previous, parentId, node));
       setExpandedIds((previous) => new Set(previous).add(parentId));
       setSelectedNodeId(node.id);
-      if (node.kind === "file") setActiveFileId(node.id);
+      if (node.kind === "file") {
+        setActiveFileId(node.id);
+        setOpenTabIds((prev) => (prev.includes(node.id) ? prev : [...prev, node.id]));
+      }
 
       return { id: node.id, kind };
     },
@@ -150,11 +243,25 @@ export function useProject(): ProjectState {
   const renameNode = React.useCallback((id: string, name: string) => {
     const trimmed = name.trim();
     if (!trimmed) return;
-    setTree((previous) =>
-      updateNode(previous, id, (node) =>
-        node.name === trimmed ? node : { ...node, name: trimmed },
-      ),
-    );
+    setTree((previous) => {
+      const parentId = findParentId(previous, id);
+      if (parentId) {
+        const parent = findNode(previous, parentId);
+        const duplicate = (parent?.children ?? []).some(
+          (child) => child.id !== id && child.name.toLowerCase() === trimmed.toLowerCase(),
+        );
+        if (duplicate) return previous;
+      }
+      return updateNode(previous, id, (node) =>
+        node.name === trimmed
+          ? node
+          : {
+              ...node,
+              name: trimmed,
+              ...(node.kind === "file" ? { fileKind: fileKindForName(trimmed) } : {}),
+            },
+      );
+    });
   }, []);
 
   const deleteNode = React.useCallback(
@@ -165,6 +272,7 @@ export function useProject(): ProjectState {
       if (nextTree === tree) return;
 
       setTree(nextTree);
+      setOpenTabIds((prev) => prev.filter((tabId) => !!findNode(nextTree, tabId)));
 
       setExpandedIds((previous) => {
         const folderIds = collectFolderIds(nextTree);
@@ -218,19 +326,35 @@ export function useProject(): ProjectState {
     [tree, activeFile],
   );
 
+  const resetProject = React.useCallback(() => {
+    try {
+      window.localStorage.removeItem(STORAGE_KEY);
+    } catch {
+      // Ignore storage errors.
+    }
+    setTree(PROJECT_TREE);
+    setExpandedIds(new Set(DEFAULT_EXPANDED_FOLDERS));
+    setSelectedNodeId(DEFAULT_SELECTED_FILE);
+    setActiveFileId(DEFAULT_SELECTED_FILE);
+    setOpenTabIds([DEFAULT_SELECTED_FILE]);
+  }, []);
+
   return {
     tree,
     expandedIds,
     selectedNodeId,
     activeFileId,
+    openTabIds,
     activeFile,
     activeFilePath,
     toggleFolder,
     collapseAll,
     selectNode,
+    closeTab,
     addNode,
     renameNode,
     deleteNode,
     updateFileContent,
+    resetProject,
   };
 }

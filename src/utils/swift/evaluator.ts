@@ -824,6 +824,27 @@ function callBuiltin(name: string, args: EvaluatedArg[], host: EvalHost): Value 
         const count = Number(args.find((a) => a.label === "count")?.value ?? 0);
         return repeated.repeat(Math.max(0, count));
       }
+      const formatArg = args.find((a) => a.label === "format");
+      if (formatArg) {
+        const template = typeof formatArg.value === "string" ? formatArg.value : swiftDescription(formatArg.value);
+        const rest = args.filter((a) => a !== formatArg).map((a) => a.value);
+        let idx = 0;
+        return template.replace(/%(%|(?:\.(\d+))?(?:ll|l)?([@sdiufFeEgG]))/g, (_match, spec: string, prec: string | undefined, kind: string | undefined) => {
+          if (spec === "%") return "%";
+          const arg = rest[idx++];
+          if (kind === "d" || kind === "i" || kind === "u") {
+            const n = numOf(arg) ?? Number(arg ?? 0);
+            return String(Number.isFinite(n) ? Math.trunc(n) : 0);
+          }
+          if (kind === "f" || kind === "F" || kind === "e" || kind === "E" || kind === "g" || kind === "G") {
+            const n = numOf(arg) ?? Number(arg ?? 0);
+            const digits = prec !== undefined ? Number(prec) : 6;
+            if (!Number.isFinite(n)) return String(n);
+            return kind === "e" || kind === "E" ? n.toExponential(digits) : n.toFixed(digits);
+          }
+          return swiftDescription(arg);
+        });
+      }
       return swiftDescription(v);
     }
     case "Bool":
@@ -1537,7 +1558,14 @@ export function swiftEquals(left: Value, right: Value): boolean {
   if (left === right) return true;
   if (isNil(left) && isNil(right)) return true;
   if (isImplicit(left) && isImplicit(right)) {
-    return left.path.join(".") === right.path.join(".");
+    const lp = left.path.join(".");
+    const rp = right.path.join(".");
+    if (lp === rp) return true;
+    // Match qualified enum/member cases (`Tab.home`) against implicit `.home`.
+    if (left.path.length === 1 || right.path.length === 1) {
+      return left.path[left.path.length - 1] === right.path[right.path.length - 1];
+    }
+    return false;
   }
   if (isColor(left) && isColor(right)) {
     return left.name === right.name && left.alpha === right.alpha;

@@ -670,5 +670,108 @@ check("a frame fill inside an HStack becomes a flexible row item", () => {
   assert.equal(/[;"]width:100%/.test(html), false, "width:100% would squeeze the row siblings");
 });
 
+console.log("\nregression fixes");
+
+check("@main App struct extracts WindowGroup root across companion files", () => {
+  const appSource = `
+    import SwiftUI
+    @main
+    struct MyApp: App {
+      var body: some Scene {
+        WindowGroup {
+          HomeView()
+        }
+      }
+    }
+  `;
+  const homeSource = `
+    struct HomeView: View {
+      var body: some View { Text("Welcome Home") }
+    }
+  `;
+  const { runtime, diagnostics } = interpret(appSource, [homeSource]);
+  const screen = runtime.buildScreen();
+  assert.equal(diagnostics.length, 0);
+  assert.equal(screen.node.type, "Text");
+  assert.equal(screen.node.text, "Welcome Home");
+});
+
+check("multi-file interpret resolves companion views without replacing active entry", () => {
+  const active = `struct ActiveView: View { var body: some View { BadgeView() } }`;
+  const companion = `struct ContentView: View { var body: some View { Text("Wrong") } }
+                     struct BadgeView: View { var body: some View { Text("Badge OK") } }`;
+  const { runtime, diagnostics } = interpret(active, [companion]);
+  const screen = runtime.buildScreen();
+  assert.equal(diagnostics.length, 0);
+  assert.equal(screen.node.text, "Badge OK");
+});
+
+check("qualified enum case Tab.home matches implicit .home in switch", () => {
+  const src = `
+    enum Tab { case home, settings }
+    struct Demo: View {
+      @State private var tab = Tab.home
+      var body: some View {
+        switch tab {
+        case .home: Text("Home")
+        case .settings: Text("Settings")
+        }
+      }
+    }
+  `;
+  const { runtime } = interpret(src);
+  assert.equal(runtime.buildScreen().node.text, "Home");
+});
+
+check("String(format:) formats floats, integers, strings and escaped percent", () => {
+  const src = `
+    struct Demo: View {
+      var body: some View {
+        VStack {
+          Text(String(format: "%.2f", 3.14159))
+          Text(String(format: "%@: %d%%", "Done", 75))
+        }
+      }
+    }
+  `;
+  const { runtime } = interpret(src);
+  const children = runtime.buildScreen().node.children;
+  assert.equal(children[0].text, "3.14");
+  assert.equal(children[1].text, "Done: 75%");
+});
+
+check("preferredColorScheme(.dark) surfaces on the rendered Screen", () => {
+  const src = `
+    struct Demo: View {
+      var body: some View {
+        Text("Night").preferredColorScheme(.dark)
+      }
+    }
+  `;
+  const { runtime } = interpret(src);
+  assert.equal(runtime.buildScreen().colorScheme, "dark");
+});
+
+check("onChange(of:) binds its closure parameter(s)", () => {
+  const src = `
+    struct Demo: View {
+      @State private var count = 0
+      var body: some View {
+        Text("\\(count)")
+          .onChange(of: count) { newVal in
+            print("val=\\(newVal)")
+          }
+      }
+    }
+  `;
+  const { runtime } = interpret(src);
+  const logs: string[] = [];
+  runtime.setLogHandler((m) => logs.push(m));
+  const node = runtime.buildScreen().node;
+  const mod = node.modifiers.find((m) => m.name === "onChange");
+  mod?.onChangeAction?.(0, 42);
+  assert.deepEqual(logs, ["val=42"]);
+});
+
 console.log(`\n${passed} passed, ${failed} failed`);
 if (failed > 0) process.exitCode = 1;

@@ -69,7 +69,7 @@ const QuickOpen: React.FC<QuickOpenProps> = ({ tree, onSelect, onClose }) => {
                 onClose();
               } else if (event.key === "ArrowDown") {
                 event.preventDefault();
-                setActiveIndex((index) => Math.min(index + 1, results.length - 1));
+                setActiveIndex((index) => (results.length > 0 ? Math.min(index + 1, results.length - 1) : 0));
               } else if (event.key === "ArrowUp") {
                 event.preventDefault();
                 setActiveIndex((index) => Math.max(index - 1, 0));
@@ -78,7 +78,7 @@ const QuickOpen: React.FC<QuickOpenProps> = ({ tree, onSelect, onClose }) => {
                 commit(activeIndex);
               }
             }}
-            placeholder="Open quickly — type a file name"
+            placeholder="Open quickly: type a file name (Ctrl+Shift+O)"
             spellCheck={false}
             className="h-6 min-w-0 flex-1 bg-transparent text-[13px] text-xcode-text outline-none placeholder:text-xcode-textDim/70"
           />

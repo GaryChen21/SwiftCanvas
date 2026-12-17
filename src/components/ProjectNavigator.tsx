@@ -1,7 +1,8 @@
 import React from "react";
 import { countProjectFiles, type ProjectNode } from "../data/projectTree";
 import type { CreateNodeKind, ProjectState } from "../hooks/useProject";
-import { findNode } from "../utils/projectTreeOps";
+import type { Diagnostic } from "../utils/swift/lexer";
+import { findNode, flattenFiles } from "../utils/projectTreeOps";
 import {
   ChevronIcon,
   EllipsisIcon,
@@ -259,11 +260,43 @@ const MenuItem: React.FC<{
   </button>
 );
 
+type NavigatorTab = "project" | "find" | "issues";
+
+function filterTree(node: ProjectNode, query: string): ProjectNode | null {
+  if (!query) return node;
+  const q = query.toLowerCase();
+  if (node.kind === "file") {
+    return node.name.toLowerCase().includes(q) ? node : null;
+  }
+  const matchedChildren = (node.children ?? [])
+    .map((child) => filterTree(child, q))
+    .filter((child): child is ProjectNode => child !== null);
+  if (node.id === "root" || node.name.toLowerCase().includes(q) || matchedChildren.length > 0) {
+    return { ...node, children: matchedChildren };
+  }
+  return null;
+}
+
+export interface ProjectNavigatorProps {
+  project: ProjectState;
+  width?: number;
+  diagnostics?: readonly Diagnostic[];
+  onRevealLine?: (line: number) => void;
+}
+
 /**
- * Xcode-style project navigator backed by useProject(): recursive folders,
- * inline rename and a right-click / ellipsis action menu for CRUD.
+ * Xcode-style navigator sidebar: selector strip (Project / Find / Issues),
+ * recursive folder tree with inline rename & CRUD menu, and bottom filter bar.
  */
-const ProjectNavigator: React.FC<{ project: ProjectState }> = ({ project }) => {
+const ProjectNavigator: React.FC<ProjectNavigatorProps> = ({
+  project,
+  width = 250,
+  diagnostics = [],
+  onRevealLine,
+}) => {
+  const [navTab, setNavTab] = React.useState<NavigatorTab>("project");
+  const [filter, setFilter] = React.useState("");
+  const [findQuery, setFindQuery] = React.useState("");
   const [renamingId, setRenamingId] = React.useState<string | null>(null);
   const [menu, setMenu] = React.useState<{
     nodeId: string;
@@ -328,63 +361,243 @@ const ProjectNavigator: React.FC<{ project: ProjectState }> = ({ project }) => {
   const menuNode = menu ? findNode(project.tree, menu.nodeId) : null;
   const menuIsRoot = menuNode?.id === project.tree.id;
 
+  const visibleTree = React.useMemo(
+    () => (filter.trim() ? (filterTree(project.tree, filter.trim()) ?? { ...project.tree, children: [] }) : project.tree),
+    [project.tree, filter],
+  );
+
+  const searchMatches = React.useMemo(() => {
+    const q = findQuery.trim().toLowerCase();
+    if (!q) return [];
+    const out: { node: ProjectNode; folder: string; line: number; text: string }[] = [];
+    for (const entry of flattenFiles(project.tree)) {
+      const lines = (entry.node.content ?? "").split("\n");
+      for (let i = 0; i < lines.length; i++) {
+        if (lines[i].toLowerCase().includes(q)) {
+          out.push({ node: entry.node, folder: entry.folder, line: i + 1, text: lines[i].trim() });
+          if (out.length >= 120) return out;
+        }
+      }
+    }
+    return out;
+  }, [project.tree, findQuery]);
+
+  const navButtons: { id: NavigatorTab; label: string; icon: React.ReactNode; badge?: number }[] = [
+    {
+      id: "project",
+      label: "Project Navigator",
+      icon: <SidebarProjectIcon />,
+    },
+    {
+      id: "find",
+      label: "Find Navigator",
+      icon: (
+        <svg viewBox="0 0 16 16" aria-hidden="true" className="h-3.5 w-3.5">
+          <circle cx="6.8" cy="6.8" r="4.4" fill="none" stroke="currentColor" strokeWidth="1.2" />
+          <path d="m10.2 10.2 3.3 3.3" stroke="currentColor" strokeWidth="1.2" strokeLinecap="round" />
+        </svg>
+      ),
+    },
+    {
+      id: "issues",
+      label: "Issue Navigator",
+      badge: diagnostics.length > 0 ? diagnostics.length : undefined,
+      icon: (
+        <svg viewBox="0 0 16 16" aria-hidden="true" className="h-3.5 w-3.5">
+          <path d="M8 2.2 14 13H2z" fill="none" stroke="currentColor" strokeWidth="1.15" strokeLinejoin="round" />
+          <path d="M8 6.2v3.1M8 11.1v.4" stroke="currentColor" strokeWidth="1.2" strokeLinecap="round" />
+        </svg>
+      ),
+    },
+  ];
+
   return (
-    <aside className="flex h-full w-[260px] shrink-0 flex-col border-r border-black/50 bg-[#242428] 2xl:w-[276px]">
-      <div className="flex h-[36px] shrink-0 items-center justify-between gap-2 border-b border-black/30 px-3">
-        <div className="flex min-w-0 items-center gap-1.5 text-[10px] font-semibold uppercase tracking-[0.07em] text-xcode-textDim">
-          <SidebarProjectIcon />
-          <span className="truncate">Project Navigator</span>
+    <aside
+      className="flex h-full shrink-0 flex-col border-r border-black/50 bg-[#242428]"
+      style={{ width }}
+    >
+      {/* Xcode Navigator selector bar */}
+      <div className="flex h-[28px] shrink-0 items-center justify-between border-b border-black/35 bg-[#2a2a2e] px-2">
+        <div className="flex items-center gap-0.5">
+          {navButtons.map((btn) => (
+            <button
+              key={btn.id}
+              type="button"
+              title={btn.label}
+              aria-label={btn.label}
+              aria-pressed={navTab === btn.id}
+              onClick={() => setNavTab(btn.id)}
+              className={`relative flex h-6 w-7 items-center justify-center rounded-[4px] transition-colors ${
+                navTab === btn.id
+                  ? "text-[#0a84ff]"
+                  : "text-xcode-textDim hover:bg-white/10 hover:text-xcode-text"
+              }`}
+            >
+              {btn.icon}
+              {btn.badge !== undefined && (
+                <span className="absolute -right-0.5 -top-0.5 flex h-3.5 min-w-[14px] items-center justify-center rounded-full bg-[#ffd60a] px-0.5 text-[8.5px] font-bold leading-none text-black">
+                  {btn.badge}
+                </span>
+              )}
+            </button>
+          ))}
         </div>
 
-        <div className="flex shrink-0 items-center gap-0.5">
-          <ToolbarButton
-            label="New File"
-            onClick={() => createNode("file", project.selectedNodeId || project.tree.id)}
+        {navTab === "project" && (
+          <div className="flex shrink-0 items-center gap-0.5">
+            <ToolbarButton
+              label="New File"
+              onClick={() => createNode("file", project.selectedNodeId || project.tree.id)}
+            >
+              <NewFileIcon />
+            </ToolbarButton>
+            <ToolbarButton
+              label="New Folder"
+              onClick={() => createNode("folder", project.selectedNodeId || project.tree.id)}
+            >
+              <NewFolderIcon />
+            </ToolbarButton>
+            <ToolbarButton label="Collapse All" onClick={project.collapseAll}>
+              <svg viewBox="0 0 12 12" aria-hidden="true" className="h-3 w-3">
+                <path
+                  d="M2.2 7.6 6 3.8l3.8 3.8M2.2 10.2 6 6.4l3.8 3.8"
+                  fill="none"
+                  stroke="currentColor"
+                  strokeWidth="1.2"
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                />
+              </svg>
+            </ToolbarButton>
+          </div>
+        )}
+      </div>
+
+      {navTab === "project" ? (
+        <>
+          <div
+            role="tree"
+            aria-label="Project files"
+            className="xcode-scroll min-h-0 flex-1 overflow-x-hidden overflow-y-auto py-1.5"
           >
-            <NewFileIcon />
-          </ToolbarButton>
-          <ToolbarButton
-            label="New Folder"
-            onClick={() => createNode("folder", project.selectedNodeId || project.tree.id)}
-          >
-            <NewFolderIcon />
-          </ToolbarButton>
-          <ToolbarButton label="Collapse All" onClick={project.collapseAll}>
-            <svg viewBox="0 0 12 12" aria-hidden="true" className="h-3 w-3">
-              <path
-                d="M2.2 7.6 6 3.8l3.8 3.8M2.2 10.2 6 6.4l3.8 3.8"
-                fill="none"
-                stroke="currentColor"
-                strokeWidth="1.2"
-                strokeLinecap="round"
-                strokeLinejoin="round"
-              />
-            </svg>
-          </ToolbarButton>
+            <TreeRow
+              node={visibleTree}
+              depth={0}
+              project={project}
+              renamingId={renamingId}
+              onStartRename={startRename}
+              onCommitRename={commitRename}
+              onCancelRename={() => setRenamingId(null)}
+              onOpenMenu={openMenu}
+            />
+          </div>
+
+          {/* Xcode bottom filter bar */}
+          <div className="flex h-[28px] shrink-0 items-center gap-1.5 border-t border-black/35 bg-[#202024] px-2">
+            <input
+              type="text"
+              value={filter}
+              onChange={(event) => setFilter(event.target.value)}
+              placeholder="Filter"
+              aria-label="Filter project files"
+              spellCheck={false}
+              className="h-[20px] min-w-0 flex-1 rounded-[4px] border border-white/10 bg-black/25 px-2 text-[11px] text-xcode-text outline-none placeholder:text-xcode-textDim/60 focus:border-[#0a84ff]"
+            />
+            {filter && (
+              <button
+                type="button"
+                onClick={() => setFilter("")}
+                aria-label="Clear filter"
+                className="text-[11px] text-xcode-textDim hover:text-xcode-text"
+              >
+                ×
+              </button>
+            )}
+            <span className="shrink-0 text-[9.5px] tabular-nums text-xcode-textDim/60">
+              {countProjectFiles(project.tree)}
+            </span>
+          </div>
+        </>
+      ) : navTab === "find" ? (
+        <div className="flex min-h-0 flex-1 flex-col">
+          <div className="border-b border-black/30 p-2">
+            <input
+              type="text"
+              value={findQuery}
+              onChange={(event) => setFindQuery(event.target.value)}
+              placeholder="Find in project..."
+              aria-label="Find in project"
+              spellCheck={false}
+              autoFocus
+              className="h-[24px] w-full rounded-[4px] border border-white/10 bg-black/25 px-2 text-[11.5px] text-xcode-text outline-none placeholder:text-xcode-textDim/60 focus:border-[#0a84ff]"
+            />
+          </div>
+          <div className="xcode-scroll min-h-0 flex-1 overflow-y-auto py-1">
+            {!findQuery.trim() ? (
+              <div className="px-3 py-4 text-[11px] text-xcode-textDim/70">
+                Type to search across all project files.
+              </div>
+            ) : searchMatches.length === 0 ? (
+              <div className="px-3 py-4 text-[11px] text-xcode-textDim/70">
+                No matches found.
+              </div>
+            ) : (
+              searchMatches.map((match, idx) => (
+                <button
+                  key={`${match.node.id}:${match.line}:${idx}`}
+                  type="button"
+                  onClick={() => {
+                    project.selectNode(match.node);
+                    window.setTimeout(() => onRevealLine?.(match.line), 30);
+                  }}
+                  className="flex w-full flex-col gap-0.5 border-b border-white/[0.04] px-3 py-1.5 text-left transition-colors hover:bg-white/[0.06]"
+                >
+                  <div className="flex items-center justify-between gap-2 text-[10.5px]">
+                    <span className="truncate font-medium text-xcode-text">{match.node.name}</span>
+                    <span className="shrink-0 tabular-nums text-xcode-textDim">:{match.line}</span>
+                  </div>
+                  <span className="truncate font-mono text-[10px] text-xcode-textDim">
+                    {match.text}
+                  </span>
+                </button>
+              ))
+            )}
+          </div>
         </div>
-      </div>
-
-      <div
-        role="tree"
-        aria-label="Project files"
-        className="xcode-scroll min-h-0 flex-1 overflow-x-hidden overflow-y-auto py-1.5"
-      >
-        <TreeRow
-          node={project.tree}
-          depth={0}
-          project={project}
-          renamingId={renamingId}
-          onStartRename={startRename}
-          onCommitRename={commitRename}
-          onCancelRename={() => setRenamingId(null)}
-          onOpenMenu={openMenu}
-        />
-      </div>
-
-      <div className="flex h-[26px] shrink-0 items-center justify-between border-t border-black/30 px-3 text-[10px] text-xcode-textDim/70">
-        <span>{countProjectFiles(project.tree)} files</span>
-        <span>Swift</span>
-      </div>
+      ) : (
+        <div className="xcode-scroll min-h-0 flex-1 overflow-y-auto py-1">
+          {diagnostics.length === 0 ? (
+            <div className="px-3 py-4 text-[11px] text-xcode-textDim/70">
+              No issues in the current file.
+            </div>
+          ) : (
+            diagnostics.map((d, idx) => (
+              <button
+                key={`${d.start}-${idx}`}
+                type="button"
+                onClick={() => onRevealLine?.(d.line || 1)}
+                className="flex w-full items-start gap-2 border-b border-white/[0.04] px-3 py-2 text-left text-[11px] transition-colors hover:bg-white/[0.06]"
+              >
+                <span
+                  className={`mt-1 h-2 w-2 shrink-0 rounded-full ${
+                    d.severity === "error"
+                      ? "bg-[#ff453a]"
+                      : d.severity === "warn"
+                        ? "bg-[#ffd60a]"
+                        : "bg-sky-400"
+                  }`}
+                />
+                <div className="min-w-0 flex-1">
+                  <div className="break-words text-xcode-text">{d.message}</div>
+                  <div className="mt-0.5 text-[10px] text-xcode-textDim">
+                    {project.activeFile?.name ?? "File"} · line {d.line || 1}
+                  </div>
+                </div>
+              </button>
+            ))
+          )}
+        </div>
+      )}
 
       {menu && menuNode && (
         <div

@@ -1080,8 +1080,8 @@ export class Parser {
 
     const inner = this.readBraceBlock() ?? [];
     const members = parseMembers(inner, this.diags);
-    const isView = conformances.includes("View") || members.some((m) => m.k === "body");
     const isApp = conformances.includes("App");
+    const isView = !isApp && (conformances.includes("View") || members.some((m) => m.k === "body"));
 
     return { name, conformances, members, isView, isApp };
   }

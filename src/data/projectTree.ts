@@ -146,6 +146,7 @@ struct StatusBadge: View {
         HStack {
             Circle()
                 .foregroundColor(.green)
+                .frame(width: 10, height: 10)
             Text("Build Succeeded")
                 .foregroundColor(.green)
         }
@@ -164,17 +165,24 @@ struct StatusBadge: View {
               content: `import SwiftUI
 
 struct DetailView: View {
+    @Environment(\\.dismiss) private var dismiss
+
     var body: some View {
-        VStack {
+        VStack(spacing: 12) {
             Text("Detail")
                 .font(.title)
                 .foregroundColor(.blue)
 
             Text("A second SwiftUI screen.")
+                .foregroundColor(.secondary)
 
-            Button("Back") { }
+            Button("Back") {
+                dismiss()
+            }
+            .buttonStyle(.borderedProminent)
         }
         .padding()
+        .navigationTitle("Detail")
     }
 }
 `,

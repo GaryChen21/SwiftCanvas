@@ -1,6 +1,6 @@
 import React from "react";
 import type { PreviewRuntime, RModifier, RNode, Screen, ModalSpec } from "../utils/swift/viewBuilder";
-import { numOf, truthy, type Value } from "../utils/swift/evaluator";
+import { numOf, swiftEquals, truthy, type Value } from "../utils/swift/evaluator";
 import {
   frameClasses,
   frameLayout,
@@ -49,6 +49,8 @@ interface ViewEnv {
   symbolScale: number;
   /** Insets currently reserved by the app shell (0 when ignored at root). */
   safeArea: { top: number; bottom: number };
+  colorScheme: "light" | "dark";
+  textTransform?: "uppercase" | "lowercase";
 }
 
 const BASE_ENV: ViewEnv = {
@@ -61,6 +63,7 @@ const BASE_ENV: ViewEnv = {
   inList: false,
   symbolScale: 1,
   safeArea: { top: METRICS.safeAreaTop, bottom: METRICS.safeAreaBottom },
+  colorScheme: "light",
 };
 
 /* ══════════════════════════════ Modifier helpers ══════════════════════════════ */
@@ -71,7 +74,7 @@ const ENV_MODIFIERS = new Set([
   "multilineTextAlignment", "lineSpacing", "lineLimit", "keyboardType",
   "textCase", "disabled", "buttonStyle", "toggleStyle", "pickerStyle",
   "listStyle", "labelStyle", "textFieldStyle", "progressViewStyle",
-  "controlSize", "symbolRenderingMode", "colorScheme", "dynamicTypeSize",
+  "controlSize", "symbolRenderingMode", "colorScheme", "preferredColorScheme", "dynamicTypeSize",
   "autocorrectionDisabled", "textInputAutocapitalization", "submitLabel",
   "headerProminence", "environment", "labelsHidden", "menuStyle",
   "navigationBarTitleDisplayMode", "navigationTitle", "navigationBarBackButtonHidden",
@@ -145,9 +148,26 @@ function resolveEnv(node: RNode, parent: ViewEnv): ViewEnv {
         if (typeof value === "number") env = { ...env, lineLimit: value };
         break;
       }
-      case "disabled":
-        env = { ...env, disabled: true };
+      case "disabled": {
+        const value = firstPositional(mod);
+        env = { ...env, disabled: value === undefined ? true : truthy(value) };
         break;
+      }
+      case "textCase": {
+        const name = isImplicitName(firstPositional(mod));
+        if (name === "uppercase" || name === "lowercase") {
+          env = { ...env, textTransform: name };
+        }
+        break;
+      }
+      case "colorScheme":
+      case "preferredColorScheme": {
+        const name = isImplicitName(firstPositional(mod));
+        if (name === "dark" || name === "light") {
+          env = { ...env, colorScheme: name };
+        }
+        break;
+      }
       case "fixedSize":
         env = { ...env, fixedSize: true };
         break;
@@ -392,13 +412,17 @@ const ViewNode: React.FC<{ node: RNode; env: ViewEnv }> = ({ node, env: parentEn
 
   // SwiftUI lifecycle hooks.
   const appear = React.useMemo(
-    () => node.modifiers.filter((m) => m.name === "onAppear" && m.action).map((m) => m.action!),
+    () =>
+      node.modifiers
+        .filter((m) => (m.name === "onAppear" || m.name === "task") && m.action)
+        .map((m) => m.action!),
     [node],
   );
   const disappear = React.useMemo(
     () => node.modifiers.filter((m) => m.name === "onDisappear" && m.action).map((m) => m.action!),
     [node],
   );
+  const prevOnChangeRef = React.useRef<Map<string, Value>>(new Map());
 
   React.useEffect(() => {
     for (const action of appear) action();
@@ -408,6 +432,25 @@ const ViewNode: React.FC<{ node: RNode; env: ViewEnv }> = ({ node, env: parentEn
     // Mount-only per view identity, matching SwiftUI's onAppear semantics.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [node.id]);
+
+  React.useEffect(() => {
+    const prevMap = prevOnChangeRef.current;
+    node.modifiers.forEach((mod, index) => {
+      if (mod.name !== "onChange" || !mod.onChangeAction) return;
+      const ofArg = mod.args.find((a) => a.label === "of") ?? mod.args[0];
+      const nextVal = ofArg?.value;
+      const key = String(index);
+      if (prevMap.has(key)) {
+        const prevVal = prevMap.get(key);
+        if (!swiftEquals(prevVal, nextVal)) {
+          prevMap.set(key, nextVal);
+          mod.onChangeAction(prevVal, nextVal);
+        }
+      } else {
+        prevMap.set(key, nextVal);
+      }
+    });
+  });
 
   const base = renderBase(node, env);
   return <>{wrapModifiers(node, base, env)}</>;
@@ -1060,8 +1103,9 @@ const TextBlock: React.FC<{ node: RNode; env: ViewEnv }> = ({ node, env }) => {
     fontStyle: font.italic ? "italic" : undefined,
     lineHeight: `${env.lineSpacing ? font.lineHeight + env.lineSpacing : font.lineHeight}px`,
     letterSpacing: font.letterSpacing !== undefined ? `${font.letterSpacing}px` : undefined,
-    color: env.color ?? "#000000",
+    color: env.color ?? (env.colorScheme === "dark" ? "#FFFFFF" : "#000000"),
     textAlign: cssTextAlign(env.multiline),
+    textTransform: env.textTransform,
     whiteSpace: "pre-wrap",
     wordBreak: "break-word",
   };
@@ -1236,6 +1280,7 @@ const ButtonBlock: React.FC<{ node: RNode; env: ViewEnv }> = ({ node, env }) => 
   const action = node.action;
 
   const handle = () => {
+    if (env.disabled) return;
     if (action) action();
   };
 
@@ -1282,11 +1327,12 @@ const ButtonBlock: React.FC<{ node: RNode; env: ViewEnv }> = ({ node, env }) => 
     return (
       <button
         type="button"
+        disabled={env.disabled}
         onClick={handle}
-        className={buttonClass("cursor-pointer active:opacity-70")}
+        className={buttonClass(env.disabled ? "cursor-not-allowed" : "cursor-pointer active:opacity-70")}
         style={{
           ...textStyle,
-          color: role === "destructive" ? "#fff" : "#fff",
+          color: env.color ?? "#fff",
           background: role === "destructive" ? "#FF3B30" : env.tint,
           borderRadius: 8,
           padding: "7px 14px",
@@ -1302,15 +1348,16 @@ const ButtonBlock: React.FC<{ node: RNode; env: ViewEnv }> = ({ node, env }) => 
     return (
       <button
         type="button"
+        disabled={env.disabled}
         onClick={handle}
-        className={buttonClass("cursor-pointer active:opacity-60")}
+        className={buttonClass(env.disabled ? "cursor-not-allowed" : "cursor-pointer active:opacity-60")}
         style={{
           ...textStyle,
-          color: role === "destructive" ? "#FF3B30" : env.tint,
+          color: role === "destructive" ? "#FF3B30" : (env.color ?? env.tint),
           border: `1px solid ${role === "destructive" ? "rgba(255,59,48,0.45)" : "rgba(0,122,255,0.45)"}`,
           borderRadius: 8,
           padding: "7px 14px",
-          background: "transparent",
+          background: env.colorScheme === "dark" ? "rgba(255,255,255,0.08)" : "rgba(0,122,255,0.08)",
         }}
       >
         {label}
@@ -1320,7 +1367,19 @@ const ButtonBlock: React.FC<{ node: RNode; env: ViewEnv }> = ({ node, env }) => 
 
   if (style === "plain") {
     return (
-      <button type="button" onClick={handle} className={buttonClass("cursor-pointer active:opacity-50")} style={{ ...textStyle, color: env.color ?? "#000000", background: "transparent", border: "none", padding: 0 }}>
+      <button
+        type="button"
+        disabled={env.disabled}
+        onClick={handle}
+        className={buttonClass(env.disabled ? "cursor-not-allowed" : "cursor-pointer active:opacity-50")}
+        style={{
+          ...textStyle,
+          color: env.color ?? (env.colorScheme === "dark" ? "#FFFFFF" : "#000000"),
+          background: "transparent",
+          border: "none",
+          padding: 0,
+        }}
+      >
         {label}
       </button>
     );
@@ -1330,15 +1389,16 @@ const ButtonBlock: React.FC<{ node: RNode; env: ViewEnv }> = ({ node, env }) => 
   return (
     <button
       type="button"
+      disabled={env.disabled}
       onClick={handle}
-      className={buttonClass("cursor-pointer active:opacity-50")}
+      className={buttonClass(env.disabled ? "cursor-not-allowed" : "cursor-pointer active:opacity-50")}
       style={{
         ...textStyle,
-        color: role === "destructive" ? "#FF3B30" : env.tint,
+        color: role === "destructive" ? "#FF3B30" : (env.color ?? env.tint),
         background: "transparent",
         border: "none",
         padding: 0,
-        fontWeight: 400,
+        fontWeight: env.font.weight,
       }}
     >
       {label}
@@ -1351,10 +1411,11 @@ const NavigationLinkBlock: React.FC<{ node: RNode; env: ViewEnv }> = ({ node, en
     if (node.action) node.action();
   };
 
+  const defaultLabelColor = env.colorScheme === "dark" ? "#FFFFFF" : "#000000";
   const label = node.children.length > 0 ? (
-    <span className="flex min-w-0 flex-1 items-center gap-2">{renderChildren(node, { ...env, color: env.color ?? "#000" })}</span>
+    <span className="flex min-w-0 flex-1 items-center gap-2">{renderChildren(node, { ...env, color: env.color ?? defaultLabelColor })}</span>
   ) : (
-    <span style={{ fontFamily: cssFontFamily(env.font), fontSize: env.font.size, color: env.color ?? "#007AFF" }}>
+    <span style={{ fontFamily: cssFontFamily(env.font), fontSize: env.font.size, color: env.color ?? env.tint }}>
       {node.text ?? "Link"}
     </span>
   );
@@ -2594,8 +2655,8 @@ const TabViewBlock: React.FC<{ node: RNode; env: ViewEnv }> = ({ node, env }) =>
         style={{
           display: "flex",
           height: METRICS.tabBarHeight,
-          borderTop: "1px solid rgba(60,60,67,0.29)",
-          background: "rgba(249,249,249,0.94)",
+          borderTop: env.colorScheme === "dark" ? "1px solid rgba(84,84,88,0.65)" : "1px solid rgba(60,60,67,0.29)",
+          background: env.colorScheme === "dark" ? "rgba(28,28,30,0.94)" : "rgba(249,249,249,0.94)",
           backdropFilter: "blur(20px) saturate(1.8)",
           flexShrink: 0,
         }}
@@ -2674,13 +2735,28 @@ const ContentUnavailableBlock: React.FC<{ node: RNode; env: ViewEnv }> = ({ node
 
 /* ══════════════════════════════ Screen chrome ══════════════════════════════ */
 
-const NavBar: React.FC<{ screen: Screen; env: ViewEnv; onBack: () => void }> = ({ screen, env, onBack }) => {
+const NavBar: React.FC<{ screen: Screen; env: ViewEnv; topInset: number; onBack: () => void }> = ({
+  screen,
+  env,
+  topInset,
+  onBack,
+}) => {
   const showBar = !!screen.title || !screen.isRoot || screen.toolbar.length > 0;
   if (!showBar) return null;
   const large = screen.titleMode === "large" || (screen.titleMode === "automatic" && screen.isRoot);
+  const dark = env.colorScheme === "dark";
 
   return (
-    <div style={{ position: "relative", zIndex: 20, flexShrink: 0, background: "rgba(249,249,249,0.94)", backdropFilter: "blur(20px) saturate(1.8)" }}>
+    <div
+      style={{
+        position: "relative",
+        zIndex: 20,
+        flexShrink: 0,
+        paddingTop: topInset,
+        background: dark ? "rgba(28,28,30,0.94)" : "rgba(249,249,249,0.94)",
+        backdropFilter: "blur(20px) saturate(1.8)",
+      }}
+    >
       <div
         style={{
           display: "grid",
@@ -2713,7 +2789,7 @@ const NavBar: React.FC<{ screen: Screen; env: ViewEnv; onBack: () => void }> = (
               textAlign: "center",
               fontSize: 17,
               fontWeight: 600,
-              color: "#000",
+              color: dark ? "#FFFFFF" : "#000000",
               whiteSpace: "nowrap",
               overflow: "hidden",
               textOverflow: "ellipsis",
@@ -2732,11 +2808,11 @@ const NavBar: React.FC<{ screen: Screen; env: ViewEnv; onBack: () => void }> = (
 
       {large && screen.title && (
         <div style={{ padding: "1px 16px 8px" }}>
-          <span style={{ fontSize: 34, fontWeight: 700, letterSpacing: 0.37, color: "#000" }}>{screen.title}</span>
+          <span style={{ fontSize: 34, fontWeight: 700, letterSpacing: 0.37, color: dark ? "#FFFFFF" : "#000000" }}>{screen.title}</span>
         </div>
       )}
 
-      <div style={{ height: 0.5, background: "rgba(60,60,67,0.29)" }} />
+      <div style={{ height: 0.5, background: dark ? "rgba(84,84,88,0.65)" : "rgba(60,60,67,0.29)" }} />
     </div>
   );
 };
@@ -2757,9 +2833,11 @@ const ModalLayer: React.FC<{ modals: ModalSpec[]; env: ViewEnv }> = ({ modals, e
 
 const SheetView: React.FC<{ modal: ModalSpec; env: ViewEnv }> = ({ modal, env }) => {
   const detent = modal.detents.length > 0 ? Math.max(...modal.detents) : 0.55;
+  const dark = env.colorScheme === "dark";
+  const sheetBg = dark ? "#1C1C1E" : "#FFFFFF";
   if (modal.isFullScreen) {
     return (
-      <div style={{ position: "absolute", inset: 0, zIndex: 60, background: "#fff", display: "flex", flexDirection: "column" }}>
+      <div style={{ position: "absolute", inset: 0, zIndex: 60, background: sheetBg, display: "flex", flexDirection: "column" }}>
         <div className="min-h-0 flex-1 overflow-y-auto" style={{ flex: "1 1 0%", minHeight: 0, overflowY: "auto" }}>{modal.node && <ViewNode node={modal.node} env={env} />}</div>
       </div>
     );
@@ -2767,15 +2845,15 @@ const SheetView: React.FC<{ modal: ModalSpec; env: ViewEnv }> = ({ modal, env })
 
   return (
     <div style={{ position: "absolute", inset: 0, zIndex: 60, display: "flex", flexDirection: "column", justifyContent: "flex-end" }}>
-      <div style={{ position: "absolute", inset: 0, background: "rgba(0,0,0,0.35)" }} onClick={modal.dismiss} />
+      <div style={{ position: "absolute", inset: 0, background: "rgba(0,0,0,0.4)" }} onClick={modal.dismiss} />
       <div
         style={{
           position: "relative",
           height: `${Math.round(detent * 100)}%`,
-          background: "#fff",
+          background: sheetBg,
           borderTopLeftRadius: 12,
           borderTopRightRadius: 12,
-          boxShadow: "0 -8px 40px rgba(0,0,0,0.25)",
+          boxShadow: "0 -8px 40px rgba(0,0,0,0.3)",
           display: "flex",
           flexDirection: "column",
           animation: "swiftcanvas-sheet 280ms cubic-bezier(0.32, 0.72, 0, 1)",
@@ -2783,7 +2861,7 @@ const SheetView: React.FC<{ modal: ModalSpec; env: ViewEnv }> = ({ modal, env })
         }}
       >
         <div style={{ height: 20, display: "flex", alignItems: "center", justifyContent: "center", flexShrink: 0 }}>
-          <div style={{ width: 36, height: 5, borderRadius: 999, background: "rgba(60,60,67,0.3)" }} />
+          <div style={{ width: 36, height: 5, borderRadius: 999, background: dark ? "rgba(235,235,245,0.3)" : "rgba(60,60,67,0.3)" }} />
         </div>
         <div className="min-h-0 flex-1 overflow-y-auto" style={{ flex: "1 1 0%", minHeight: 0, overflowY: "auto" }}>{modal.node && <ViewNode node={modal.node} env={env} />}</div>
       </div>
@@ -2793,62 +2871,71 @@ const SheetView: React.FC<{ modal: ModalSpec; env: ViewEnv }> = ({ modal, env })
 
 const AlertView: React.FC<{ modal: ModalSpec; env: ViewEnv }> = ({ modal, env }) => {
   const actions = modal.actions ?? [];
+  const dark = env.colorScheme === "dark";
+  const divider = dark ? "1px solid rgba(84,84,88,0.65)" : "1px solid rgba(60,60,67,0.2)";
+  const horizontal = actions.length === 2;
   return (
-  <div style={{ position: "absolute", inset: 0, zIndex: 70, display: "flex", alignItems: "center", justifyContent: "center", background: "rgba(0,0,0,0.25)" }}>
-    <div
-      style={{
-        width: 270,
-        borderRadius: 14,
-        background: "rgba(255,255,255,0.92)",
-        backdropFilter: "blur(24px) saturate(1.8)",
-        overflow: "hidden",
-        boxShadow: "0 20px 60px rgba(0,0,0,0.3)",
-        animation: "swiftcanvas-alert 180ms ease-out",
-      }}
-    >
-      <div style={{ padding: "19px 16px 15px", textAlign: "center" }}>
-        <div style={{ fontSize: 17, fontWeight: 600, color: "#000" }}>{modal.title}</div>
-        {modal.message && (
-          <div style={{ marginTop: 4, fontSize: 13, color: "#000", opacity: 0.9 }}>
-            <ViewNode node={modal.message} env={{ ...env, font: resolveFont("body", 13), multiline: "center" }} />
-          </div>
-        )}
-      </div>
-      <div style={{ display: "flex", flexDirection: "column", borderTop: "1px solid rgba(60,60,67,0.2)" }}>
-        {actions.map((action, index) => (
-          <button
-            key={action.key ?? action.id ?? index}
-            type="button"
-            onClick={() => {
-              action.action?.();
-              modal.dismiss();
-            }}
-            className="cursor-pointer active:bg-black/5"
-            style={{
-              padding: "11px 16px",
-              fontSize: 17,
-              color: "#007AFF",
-              background: "transparent",
-              border: "none",
-              borderTop: index > 0 ? "1px solid rgba(60,60,67,0.2)" : undefined,
-            }}
-          >
-            {action.text ?? "OK"}
-          </button>
-        ))}
-        {actions.length === 0 && (
-          <button
-            type="button"
-            onClick={modal.dismiss}
-            className="cursor-pointer active:bg-black/5"
-            style={{ padding: "11px 16px", fontSize: 17, fontWeight: 600, color: "#007AFF", background: "transparent", border: "none" }}
-          >
-            OK
-          </button>
-        )}
+    <div style={{ position: "absolute", inset: 0, zIndex: 70, display: "flex", alignItems: "center", justifyContent: "center", background: "rgba(0,0,0,0.35)" }}>
+      <div
+        style={{
+          width: 270,
+          borderRadius: 14,
+          background: dark ? "rgba(38,38,40,0.92)" : "rgba(255,255,255,0.92)",
+          backdropFilter: "blur(24px) saturate(1.8)",
+          overflow: "hidden",
+          boxShadow: "0 20px 60px rgba(0,0,0,0.35)",
+          animation: "swiftcanvas-alert 180ms ease-out",
+        }}
+      >
+        <div style={{ padding: "19px 16px 15px", textAlign: "center" }}>
+          <div style={{ fontSize: 17, fontWeight: 600, color: dark ? "#FFFFFF" : "#000000" }}>{modal.title}</div>
+          {modal.message && (
+            <div style={{ marginTop: 4, fontSize: 13, color: dark ? "#FFFFFF" : "#000000", opacity: 0.9 }}>
+              <ViewNode node={modal.message} env={{ ...env, font: resolveFont("body", 13), multiline: "center" }} />
+            </div>
+          )}
+        </div>
+        <div style={{ display: "flex", flexDirection: horizontal ? "row" : "column", borderTop: divider }}>
+          {actions.map((action, index) => {
+            const role = isImplicitName(action.args?.find((a) => a.label === "role")?.value);
+            return (
+              <button
+                key={action.key ?? action.id ?? index}
+                type="button"
+                onClick={() => {
+                  action.action?.();
+                  modal.dismiss();
+                }}
+                className="cursor-pointer active:bg-black/5"
+                style={{
+                  flex: horizontal ? 1 : undefined,
+                  padding: "11px 16px",
+                  fontSize: 17,
+                  fontWeight: role === "cancel" ? 600 : 400,
+                  color: role === "destructive" ? "#FF3B30" : env.tint,
+                  background: "transparent",
+                  border: "none",
+                  borderTop: !horizontal && index > 0 ? divider : undefined,
+                  borderLeft: horizontal && index > 0 ? divider : undefined,
+                }}
+              >
+                {action.text ?? "OK"}
+              </button>
+            );
+          })}
+          {actions.length === 0 && (
+            <button
+              type="button"
+              onClick={modal.dismiss}
+              className="cursor-pointer active:bg-black/5"
+              style={{ width: "100%", padding: "11px 16px", fontSize: 17, fontWeight: 600, color: env.tint, background: "transparent", border: "none" }}
+            >
+              OK
+            </button>
+          )}
+        </div>
       </div>
     </div>
-  </div>
   );
 };
 
@@ -2858,39 +2945,102 @@ export interface SwiftPreviewProps {
   runtime: PreviewRuntime;
   onLog?: (message: string) => void;
   isRunning?: boolean;
+  safeTop?: number;
+  safeBottom?: number;
+  colorScheme?: "light" | "dark";
+  onColorSchemeChange?: (scheme: "light" | "dark") => void;
+  emptyMessage?: string;
 }
 
-const SwiftPreview: React.FC<SwiftPreviewProps> = ({ runtime, onLog, isRunning = true }) => {
+const SwiftPreview: React.FC<SwiftPreviewProps> = ({
+  runtime,
+  onLog,
+  isRunning = true,
+  safeTop,
+  safeBottom,
+  colorScheme = "light",
+  onColorSchemeChange,
+  emptyMessage,
+}) => {
   const version = React.useSyncExternalStore(runtime.subscribe, runtime.getSnapshot);
 
-  React.useEffect(() => {
+  // Attach before child ViewNode useEffects run so onAppear { print(...) } is captured.
+  runtime.setLogHandler(onLog ?? null);
+  React.useLayoutEffect(() => {
     runtime.setLogHandler(onLog ?? null);
     return () => runtime.setLogHandler(null);
   }, [runtime, onLog]);
 
   const screen = React.useMemo(() => runtime.buildScreen(), [runtime, version]);
+  const effectiveScheme: "light" | "dark" = screen.colorScheme ?? colorScheme;
+  const dark = effectiveScheme === "dark";
+
+  React.useEffect(() => {
+    onColorSchemeChange?.(effectiveScheme);
+  }, [effectiveScheme, onColorSchemeChange]);
 
   if (!isRunning) {
     return (
       <div
-        className="flex h-full w-full flex-col items-center justify-center gap-1 bg-white"
-        style={{ display: "flex", flexDirection: "column", height: "100%", width: "100%", alignItems: "center", justifyContent: "center", gap: 4, background: "#fff" }}
+        className="flex h-full w-full flex-col items-center justify-center gap-1"
+        style={{
+          display: "flex",
+          flexDirection: "column",
+          height: "100%",
+          width: "100%",
+          alignItems: "center",
+          justifyContent: "center",
+          gap: 4,
+          background: dark ? "#000000" : "#FFFFFF",
+        }}
       >
-        <span className="text-[13px] font-medium text-neutral-500">Preview stopped</span>
-        <span className="text-[11px] text-neutral-400">Press Run to restart the app.</span>
+        <span className="text-[13px] font-medium" style={{ color: dark ? "#8E8E93" : "#6E6E73" }}>
+          Preview paused
+        </span>
+        <span className="text-[11px]" style={{ color: dark ? "#636366" : "#8E8E93" }}>
+          Press Run or Resume to restart the app.
+        </span>
+      </div>
+    );
+  }
+
+  if (emptyMessage) {
+    return (
+      <div
+        className="flex h-full w-full flex-col items-center justify-center gap-1.5 px-6 text-center"
+        style={{
+          display: "flex",
+          flexDirection: "column",
+          height: "100%",
+          width: "100%",
+          alignItems: "center",
+          justifyContent: "center",
+          background: dark ? "#000000" : "#F2F2F7",
+        }}
+      >
+        <span className="text-[13px] font-medium" style={{ color: dark ? "#AEAEB2" : "#3A3A3C" }}>
+          No Preview Available
+        </span>
+        <span className="text-[11px] leading-relaxed" style={{ color: dark ? "#636366" : "#8E8E93" }}>
+          {emptyMessage}
+        </span>
       </div>
     );
   }
 
   const rootEdges = ignoredSafeAreaEdges(screen.node.modifiers);
-  const topInset = rootEdges.top ? 0 : METRICS.safeAreaTop;
-  const bottomInset = rootEdges.bottom ? 0 : METRICS.safeAreaBottom;
-  const env: ViewEnv = { ...BASE_ENV, safeArea: { top: topInset, bottom: bottomInset } };
+  const topInset = rootEdges.top ? 0 : (safeTop ?? METRICS.safeAreaTop);
+  const bottomInset = rootEdges.bottom ? 0 : (safeBottom ?? METRICS.safeAreaBottom);
+  const env: ViewEnv = {
+    ...BASE_ENV,
+    safeArea: { top: topInset, bottom: bottomInset },
+    colorScheme: effectiveScheme,
+  };
   const showBar = !!screen.title || !screen.isRoot || screen.toolbar.length > 0;
 
   return (
     <div
-      className="relative flex h-full w-full flex-col overflow-hidden bg-white"
+      className="relative flex h-full w-full flex-col overflow-hidden"
       style={{
         // Critical sizing is inline so the preview still fills its host when
         // the embedding page does not ship Tailwind (exports, standalone).
@@ -2900,9 +3050,9 @@ const SwiftPreview: React.FC<SwiftPreviewProps> = ({ runtime, onLog, isRunning =
         height: "100%",
         width: "100%",
         overflow: "hidden",
-        background: "#fff",
+        background: dark ? "#000000" : "#FFFFFF",
         fontFamily: FONT_STACK,
-        color: "#000",
+        color: dark ? "#FFFFFF" : "#000000",
         WebkitFontSmoothing: "antialiased",
         userSelect: "none",
       }}
@@ -2922,9 +3072,7 @@ const SwiftPreview: React.FC<SwiftPreviewProps> = ({ runtime, onLog, isRunning =
       */}
       <div style={{ display: "flex", flexDirection: "column", flexGrow: 1, minHeight: 0 }}>
         {showBar && (
-          <div style={{ flexShrink: 0, paddingTop: topInset }}>
-            <NavBar screen={screen} env={env} onBack={() => runtime.pop()} />
-          </div>
+          <NavBar screen={screen} env={env} topInset={topInset} onBack={() => runtime.pop()} />
         )}
         <div
           className="min-h-0 flex-1 overflow-y-auto"

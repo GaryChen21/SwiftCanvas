@@ -1,12 +1,14 @@
 import React from "react";
 import { interpret } from "./utils/swift";
 import { useProject } from "./hooks/useProject";
+import { flattenFiles } from "./utils/projectTreeOps";
 import IDEWorkspace from "./components/IDEWorkspace";
-import TitleBar from "./components/TitleBar";
 
 const App: React.FC = () => {
   const project = useProject();
-  const activeContent = project.activeFile?.content ?? "";
+  const activeFile = project.activeFile;
+  const activeContent = activeFile?.content ?? "";
+  const isSwiftFile = activeFile?.fileKind === "swift";
   const [previewSource, setPreviewSource] = React.useState(activeContent);
   const lastActiveFileRef = React.useRef(project.activeFileId);
 
@@ -20,78 +22,58 @@ const App: React.FC = () => {
       return;
     }
 
-    const timer = window.setTimeout(() => setPreviewSource(activeContent), 300);
+    const timer = window.setTimeout(() => setPreviewSource(activeContent), 250);
     return () => window.clearTimeout(timer);
   }, [activeContent, project.activeFileId]);
 
-  const preview = React.useMemo(() => interpret(previewSource), [previewSource]);
+  // Collect companion Swift files so views/models/App entry points resolve across files.
+  const companionSources = React.useMemo(() => {
+    if (!isSwiftFile) return [];
+    return flattenFiles(project.tree)
+      .filter((entry) => entry.node.fileKind === "swift" && entry.node.id !== project.activeFileId)
+      .map((entry) => entry.node.content ?? "");
+  }, [project.tree, project.activeFileId, isSwiftFile]);
 
-  // The runtime owns its diagnostics; subscribe so canvas-time warnings update
-  // the title bar and the issues strip.
+  const preview = React.useMemo(
+    () => (isSwiftFile ? interpret(previewSource, companionSources) : interpret("")),
+    [previewSource, companionSources, isSwiftFile],
+  );
+
+  // Keep the app subscribed when canvas-time warnings arrive.
   React.useSyncExternalStore(preview.runtime.subscribe, preview.runtime.getSnapshot);
-  const diagnostics = preview.runtime.diagnostics;
-  const clean = diagnostics.length === 0;
 
-  // Manual refresh from the editor toolbar.
+  const emptyMessage = React.useMemo(() => {
+    if (!activeFile) return "Select a SwiftUI file from the Project Navigator.";
+    if (!isSwiftFile) return `${activeFile.name} is not a Swift source file.`;
+    if (preview.runtime.program.entry.kind === "none") {
+      return `No View struct or #Preview block found in ${activeFile.name}.`;
+    }
+    return undefined;
+  }, [activeFile, isSwiftFile, preview]);
+
+  // Manual flush used by Run (Ctrl+R) and Refresh Preview.
   const activeContentRef = React.useRef(activeContent);
   activeContentRef.current = activeContent;
 
-  React.useEffect(() => {
-    const handler = () => setPreviewSource(activeContentRef.current);
-    window.addEventListener("swiftcanvas:refresh", handler);
-    return () => window.removeEventListener("swiftcanvas:refresh", handler);
+  const flushPreview = React.useCallback(() => {
+    setPreviewSource(activeContentRef.current);
   }, []);
+
+  React.useEffect(() => {
+    window.addEventListener("swiftcanvas:refresh", flushPreview);
+    return () => window.removeEventListener("swiftcanvas:refresh", flushPreview);
+  }, [flushPreview]);
 
   return (
     <div className="flex h-screen w-screen flex-col overflow-hidden bg-xcode-window font-ui text-xcode-text">
-      {/* Title bar — frameless window drag region */}
-      <TitleBar
-        documentName={project.activeFile?.name ?? "No File"}
-        right={
-          <>
-            <span
-              className={`h-2 w-2 rounded-full ${
-                clean ? "bg-green-500" : "bg-amber-400"
-              }`}
-              title={clean ? "Preview compiles cleanly" : `${diagnostics.length} diagnostic(s)`}
-            />
-            <span className="tabular-nums">
-              {diagnostics.length} diagnostic
-            </span>
-          </>
-        }
-      />
-
-      {/* Three-pane workspace */}
       <main className="min-h-0 flex-1">
-        <IDEWorkspace project={project} preview={preview} />
+        <IDEWorkspace
+          project={project}
+          preview={preview}
+          emptyMessage={emptyMessage}
+          onFlushPreview={flushPreview}
+        />
       </main>
-
-      {/* Diagnostics strip */}
-      {diagnostics.length > 0 && (
-        <footer className="max-h-32 shrink-0 overflow-y-auto border-t border-xcode-border bg-xcode-panel">
-          {diagnostics.map((d, i) => (
-            <div
-              key={`${d.start}-${i}`}
-              className="flex items-baseline gap-2 border-b border-xcode-divider px-3 py-1 text-[11px] last:border-0"
-            >
-              <span
-                className={
-                  d.severity === "error"
-                    ? "text-red-400"
-                    : d.severity === "warn"
-                      ? "text-amber-400"
-                      : "text-sky-400"
-                }
-              >
-                {d.severity.toUpperCase()}
-              </span>
-              <span className="text-xcode-textDim">@{d.start}</span>
-              <span className="truncate text-xcode-text">{d.message}</span>
-            </div>
-          ))}
-        </footer>
-      )}
     </div>
   );
 };

@@ -22,9 +22,10 @@ const KEYWORDS = [
 ];
 
 const TYPES = [
-  "Any", "AnyObject", "Array", "Bool", "Character", "Data", "Dictionary",
-  "Double", "Error", "Float", "Int", "Never", "Optional", "Result", "Set",
-  "String", "Substring", "UInt", "URL", "Void",
+  "Any", "AnyObject", "Array", "Bool", "Character", "Codable", "Data",
+  "Date", "Dictionary", "Double", "Error", "Float", "Hashable", "Identifiable",
+  "Int", "Never", "ObservableObject", "Optional", "Result", "Set", "String",
+  "Substring", "UInt", "URL", "UUID", "Void",
 ];
 
 /**
@@ -32,24 +33,39 @@ const TYPES = [
  * editor visually distinguishes framework surface from user code.
  */
 const SWIFTUI_TYPES = [
-  "App", "Button", "Circle", "Color", "Divider", "ForEach", "GeometryReader",
-  "Grid", "Group", "HStack", "Image", "LazyHStack", "LazyVStack", "Link",
-  "List", "NavigationLink", "NavigationStack", "NavigationView", "Picker",
-  "ProgressView", "Rectangle", "RoundedRectangle", "ScrollView", "Section",
-  "SecureField", "Slider", "Spacer", "Stepper", "TabView", "Text", "TextField",
-  "Toggle", "VStack", "ZStack", "Capsule", "Ellipse", "Form", "Label",
+  "AngularGradient", "AnyView", "App", "AsyncImage", "Button", "Capsule",
+  "Circle", "Color", "ColorPicker", "ContentUnavailableView", "ControlGroup",
+  "DatePicker", "DisclosureGroup", "Divider", "Ellipse", "EmptyView", "ForEach",
+  "Form", "Gauge", "GeometryReader", "Grid", "GridItem", "GridRow", "Group",
+  "HStack", "Image", "Label", "LabeledContent", "LazyHGrid", "LazyHStack",
+  "LazyVGrid", "LazyVStack", "LinearGradient", "Link", "List", "Menu",
+  "NavigationLink", "NavigationStack", "NavigationView", "Path", "Picker",
+  "ProgressView", "RadialGradient", "Rectangle", "RoundedRectangle", "Scene",
+  "ScrollView", "Section", "SecureField", "Shape", "Slider", "Spacer", "Stepper",
+  "TabView", "Text", "TextEditor", "TextField", "Toggle", "ToolbarItem",
+  "VStack", "View", "ViewThatFits", "Window", "WindowGroup", "ZStack",
 ];
 
 const SWIFTUI_MODIFIERS = [
-  "background", "bold", "border", "buttonStyle", "clipShape", "cornerRadius",
-  "disabled", "fill", "fixedSize", "font", "fontWeight", "foregroundColor",
-  "foregroundStyle", "frame", "ignoresSafeArea", "italic", "lineLimit",
-  "lineSpacing", "multilineTextAlignment", "offset", "onAppear", "onTapGesture",
-  "opacity", "overlay", "padding", "position", "progressViewStyle", "resizable",
-  "rotationEffect", "scaleEffect", "scaledToFill", "scaledToFit", "shadow",
-  "stroke", "symbolRenderingMode", "tag", "tint", "underline", "aspectRatio",
-  "accentColor", "environment", "environmentObject", "navigationTitle",
-  "listStyle", "textFieldStyle", "toggleStyle", "presentationDetents",
+  "accentColor", "alert", "animation", "aspectRatio", "autocorrectionDisabled",
+  "background", "badge", "blur", "bold", "border", "brightness", "buttonStyle",
+  "clipShape", "clipped", "colorScheme", "confirmationDialog", "contextMenu",
+  "contrast", "controlSize", "cornerRadius", "disabled", "drawingGroup",
+  "environment", "environmentObject", "fill", "fixedSize", "font", "fontWeight",
+  "foregroundColor", "foregroundStyle", "frame", "fullScreenCover",
+  "headerProminence", "id", "ignoresSafeArea", "imageScale", "italic",
+  "keyboardType", "labelStyle", "labelsHidden", "lineLimit", "lineSpacing",
+  "listStyle", "mask", "matchedGeometryEffect", "menuStyle",
+  "multilineTextAlignment", "navigationBarBackButtonHidden",
+  "navigationBarTitleDisplayMode", "navigationTitle", "offset", "onAppear",
+  "onChange", "onDisappear", "onLongPressGesture", "onSubmit", "onTapGesture",
+  "opacity", "overlay", "padding", "pickerStyle", "position",
+  "preferredColorScheme", "presentationDetents", "progressViewStyle",
+  "refreshable", "resizable", "rotationEffect", "saturation", "scaleEffect",
+  "scaledToFill", "scaledToFit", "searchable", "shadow", "sheet",
+  "strikethrough", "stroke", "submitLabel", "swipeActions",
+  "symbolRenderingMode", "tabItem", "tag", "task", "textCase", "textFieldStyle",
+  "tint", "toggleStyle", "toolbar", "transition", "trim", "underline", "zIndex",
 ];
 
 export const swiftMonarchLanguage: languages.IMonarchLanguage = {
@@ -72,8 +88,9 @@ export const swiftMonarchLanguage: languages.IMonarchLanguage = {
 
   tokenizer: {
     root: [
-      // Attributes: @State, @Binding, @EnvironmentObject, ...
+      // Attributes & compiler directives: @State, #Preview, #if, ...
       [/@[A-Za-z_]\w*/, "attribute"],
+      [/#[A-Za-z_]\w*/, "keyword"],
 
       // Identifiers: distinguish SwiftUI API from user symbols.
       [
@@ -133,9 +150,15 @@ export const swiftMonarchLanguage: languages.IMonarchLanguage = {
 
     string: [
       [/[^\\"]+/, "string"],
+      [/\\\(/, { token: "delimiter", next: "@interpolation" }],
       [/@escapes/, "string.escape"],
       [/\\./, "string.escape.invalid"],
       [/"/, { token: "string.quote", bracket: "@close", next: "@pop" }],
+    ],
+
+    interpolation: [
+      [/\)/, { token: "delimiter", next: "@pop" }],
+      { include: "@root" },
     ],
 
     multilineString: [
