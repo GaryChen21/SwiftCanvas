@@ -35,7 +35,7 @@ Verifikasi dan build produksi:
 
 ```bash
 npm run typecheck      # cek tipe TypeScript
-npm test               # 47 tes regresi interpreter
+npm test               # 61 tes regresi interpreter
 npm run test:stress    # 51 tes stres SwiftUI (grid, GeometryReader, Path, Button)
 npm run build          # build produksi (typecheck + vite)
 ```
@@ -43,16 +43,29 @@ npm run build          # build produksi (typecheck + vite)
 > Catatan Windows: bila `npm` diblokir execution policy PowerShell, gunakan
 > `npm.cmd` (mis. `npm.cmd install`).
 
+## Fitur Utama IDE
+
+- **Multi-file preview**: file Swift pendamping dalam proyek otomatis diresolusi bersama file aktif (termasuk `@main` dan view terpisah).
+- **Dark Mode**: dukungan tampilan gelap Xcode dan `.preferredColorScheme(.dark)` pada preview.
+- **Navigator lengkap**: Project Navigator (dengan filter dan folder/file CRUD), Find Navigator, dan Issue Navigator.
+- **Editor bertab & panel fleksibel**: tab multi-file dengan Jump Bar, garis pemisah yang dapat diseret (resizable panes), serta Inspector (File, Quick Help, Attributes).
+- **Snippet Library (`+`)**: sisipkan komponen SwiftUI umum (`VStack`, `HStack`, `Text`, `Button`, `Image`, `TextField`, `Toggle`, `List`, `NavigationStack`, `ScrollView`, `LazyVGrid`, dan lainnya) langsung ke posisi kursor.
+
 ## Cara Penggunaan
 
 1. Jalankan `npm run dev`, lalu buka `http://localhost:1420`.
 2. Pilih file di **Project Navigator** (kiri), lalu tulis kode SwiftUI di
-   editor tengah — misalnya `ContentView.swift`.
-3. Preview di kanan menyegarkan otomatis (debounce 300 ms). Tekan **Run**
-   atau `Ctrl/Cmd + R` untuk menjalankan ulang dengan state bersih.
-4. Pintasan: `Ctrl/Cmd + P` (buka file cepat), `Ctrl/Cmd + Shift + K`
-   (bersihkan konsol). Sintaks yang belum didukung tampil sebagai diagnostics,
-   bukan crash.
+   editor tengah (misalnya `ContentView.swift`).
+3. Preview di kanan menyegarkan otomatis (debounce 250 ms). Tekan **Run**
+   atau `Ctrl/Cmd + R` untuk menjalankan ulang dengan state bersih, dan
+   `Ctrl/Cmd + .` untuk menjeda.
+4. Pintasan utama:
+   - `Ctrl/Cmd + Shift + O` atau `Ctrl/Cmd + P`: Open Quickly (buka file cepat)
+   - `Ctrl/Cmd + 0`: tampilkan/sembunyikan Navigator
+   - `Ctrl/Cmd + Alt + 0`: tampilkan/sembunyikan Inspector
+   - `Ctrl/Cmd + Shift + Y`: tampilkan/sembunyikan Debug Area
+   - `Ctrl/Cmd + Shift + K`: bersihkan konsol
+   Sintaks yang belum didukung tampil sebagai diagnostics, bukan crash.
 
 Contoh cepat — tempel di editor lalu Run:
 

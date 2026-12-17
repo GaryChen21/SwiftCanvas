@@ -10,8 +10,11 @@
 import type {
   ArgExpr,
   EntryPoint,
+  EnumCase,
+  EnumDecl,
   Expr,
   FuncDecl,
+  GuardClause,
   MemberDecl,
   ModifierExpr,
   Param,
@@ -166,6 +169,10 @@ export class Parser {
     const block = new Block(inner);
     const diags = this.diags;
     block.statements = () => parseStatements(inner, diags);
+    block.closure = () => {
+      const { params, body } = splitClosureParams(inner);
+      return { params, stmts: parseStatements(body, diags) };
+    };
     block.viewItems = () => parseViewItems(inner, diags);
     return block;
   }
@@ -255,9 +262,12 @@ export class Parser {
           const args = this.parseCallArgs();
           node = { k: "call", callee: node, args };
         }
-        if (this.at("{")) {
+        if (!this.noTrailingClosure && this.at("{")) {
           const trailing = this.parseBlock();
-          node = { k: "call", callee: node, args: [], trailing };
+          node =
+            node.k === "call" && !node.trailing
+              ? { ...node, trailing }
+              : { k: "call", callee: node, args: [], trailing };
         }
         expr = node;
         continue;
@@ -265,7 +275,7 @@ export class Parser {
 
       if (t.k === "punct" && t.v === "(") {
         const args = this.parseCallArgs();
-        if (this.at("{")) {
+        if (!this.noTrailingClosure && this.at("{")) {
           const trailing = this.parseBlock();
           expr = { k: "call", callee: expr, args, trailing };
         } else {
@@ -418,31 +428,8 @@ export class Parser {
   private parseClosureLiteral(): Expr {
     if (!this.at("{")) return { k: "nil" };
     const inner = this.readBraceBlock() ?? [];
-
-    const params: string[] = [];
-    let bodyStart = 0;
-    if (inner.length >= 2 && inner[0].k === "ident" && inner[1].v === "in") {
-      params.push(inner[0].v);
-      bodyStart = 2;
-    } else if (
-      inner.length >= 4 &&
-      inner[0].k === "ident" &&
-      inner[1].v === "," &&
-      inner[2].k === "ident" &&
-      inner[3].v === "in"
-    ) {
-      params.push(inner[0].v, inner[2].v);
-      bodyStart = 4;
-    } else if (inner.length >= 2 && inner[0].v === "(") {
-      let i = 1;
-      while (i < inner.length && inner[i].v !== ")") {
-        if (inner[i].k === "ident") params.push(inner[i].v);
-        i++;
-      }
-      if (i + 1 < inner.length && inner[i + 1].v === "in") bodyStart = i + 2;
-    }
-
-    return { k: "closure", params, block: this.makeBlock(inner.slice(bodyStart)) };
+    const { params, body } = splitClosureParams(inner);
+    return { k: "closure", params, block: this.makeBlock(body) };
   }
 
   private parseCallArgs(): ArgExpr[] {
@@ -605,20 +592,16 @@ export class Parser {
     let cond: Expr;
     let binding: Stmt | null = null;
     if (this.isKeyword("let", "var")) {
-      this.next();
+      const mutable = this.next().v === "var";
       const nameTok = this.next();
       const name = nameTok.v;
       if (this.at(":")) {
         this.next();
         this.skipTypeAnnotation();
       }
-      if (this.eat("=")) {
-        const valueExpr = this.parseCondition();
-        cond = { k: "binary", op: "!=", left: valueExpr, right: { k: "nil" } };
-        binding = { k: "declare", name, mutable: false, value: valueExpr };
-      } else {
-        cond = { k: "bool", v: true };
-      }
+      const valueExpr: Expr = this.eat("=") ? this.parseCondition() : { k: "ident", name };
+      cond = { k: "binary", op: "!=", left: valueExpr, right: { k: "nil" } };
+      binding = { k: "declare", name, mutable, value: valueExpr };
       while (this.eat(",")) this.parseCondition();
     } else {
       cond = this.parseCondition();
@@ -647,17 +630,27 @@ export class Parser {
     };
   }
 
-    private parseGuard(): Stmt {
-      this.next();
-      const cond = this.parseCondition();
-      this.expect("else");
+  private parseGuard(): Stmt {
+    this.next();
+    const clauses: GuardClause[] = [];
+    do {
+      if (this.isKeyword("let", "var")) {
+        const mutable = this.next().v === "var";
+        const name = this.next().v;
+        if (this.at(":")) {
+          this.next();
+          this.skipTypeAnnotation();
+        }
+        const value: Expr = this.eat("=") ? this.parseCondition() : { k: "ident", name };
+        clauses.push({ k: "bind", name, mutable, value });
+      } else {
+        clauses.push({ k: "cond", expr: this.parseCondition() });
+      }
+    } while (this.eat(","));
+    this.expect("else");
     const inner = this.readBraceBlock() ?? [];
     const elseStmts = parseStatements(inner, this.diags);
-    return {
-      k: "if",
-      cond: { k: "unary", op: "!", operand: cond },
-      then: elseStmts,
-    };
+    return { k: "guard", clauses, else: elseStmts };
   }
 
     private parseWhile(): Stmt {
@@ -870,20 +863,16 @@ export class Parser {
 
     let cond: Expr;
     let binding: ViewItem | null = null;
-    if (this.isKeyword("let")) {
+    if (this.isKeyword("let", "var")) {
       this.next();
       const name = this.next().v;
       if (this.at(":")) {
         this.next();
         this.skipTypeAnnotation();
       }
-      if (this.eat("=")) {
-        const valueExpr = this.parseCondition();
-        cond = { k: "binary", op: "!=", left: valueExpr, right: { k: "nil" } };
-        binding = { k: "let", name, value: valueExpr };
-      } else {
-        cond = { k: "bool", v: true };
-      }
+      const valueExpr: Expr = this.eat("=") ? this.parseCondition() : { k: "ident", name };
+      cond = { k: "binary", op: "!=", left: valueExpr, right: { k: "nil" } };
+      binding = { k: "let", name, value: valueExpr };
       while (this.eat(",")) this.parseCondition();
     } else {
       cond = this.parseCondition();
@@ -1086,6 +1075,53 @@ export class Parser {
     return { name, conformances, members, isView, isApp };
   }
 
+  parseEnumDecl(): EnumDecl {
+    this.next(); // enum
+    const nameTok = this.next();
+    const name = nameTok.k === "ident" ? nameTok.v : "Unknown";
+
+    const conformances: string[] = [];
+    while (!this.eof() && !this.at("{")) {
+      const t = this.next();
+      if (t.k === "ident") conformances.push(t.v);
+    }
+    const rawTypes = new Set(["String", "Int", "Double", "Float", "CGFloat", "Character"]);
+    const rawType = conformances.find((c) => rawTypes.has(c));
+
+    const inner = this.readBraceBlock() ?? [];
+    const sub = new Parser(inner, this.diags);
+    const cases: EnumCase[] = [];
+
+    while (!sub.eof()) {
+      if (sub.at("{")) {
+        // Skip method / computed-property bodies so `switch` `case` labels are ignored.
+        sub.readBraceBlock();
+        continue;
+      }
+      if (sub.isKeyword("case")) {
+        sub.next();
+        do {
+          const caseTok = sub.next();
+          if (caseTok.k !== "ident" && caseTok.k !== "keyword") break;
+          if (sub.at("(")) {
+            let depth = 0;
+            do {
+              const tok = sub.next();
+              if (tok.v === "(") depth++;
+              else if (tok.v === ")") depth--;
+            } while (!sub.eof() && depth > 0);
+          }
+          const rawValue = sub.eat("=") ? sub.parseExpr() : undefined;
+          cases.push({ name: caseTok.v, ...(rawValue ? { rawValue } : {}) });
+        } while (sub.eat(","));
+        continue;
+      }
+      sub.next();
+    }
+
+    return { name, ...(rawType ? { rawType } : {}), conformances, cases };
+  }
+
   parseMember(): MemberDecl | null {
     const attributes: string[] = [];
     let environmentKey: string | undefined;
@@ -1211,23 +1247,37 @@ export function parseStatements(tokens: Tok[], diags: Diagnostic[]): Stmt[] {
   return stmts;
 }
 
-export function parseViewItems(tokens: Tok[], diags: Diagnostic[]): ViewItems {
-  const p = new Parser(tokens, diags);
-
-  const params: string[] = [];
+/** Split an optional Swift closure parameter header (`x in`, `a, b in`, `(a, b) in`). */
+export function splitClosureParams(tokens: Tok[]): { params: string[]; body: Tok[] } {
   if (tokens.length >= 2 && tokens[0].k === "ident" && tokens[1].v === "in") {
-    params.push(tokens[0].v);
-    p.pos = 2;
-  } else if (
+    return { params: [tokens[0].v], body: tokens.slice(2) };
+  }
+  if (
     tokens.length >= 4 &&
     tokens[0].k === "ident" &&
     tokens[1].v === "," &&
     tokens[2].k === "ident" &&
     tokens[3].v === "in"
   ) {
-    params.push(tokens[0].v, tokens[2].v);
-    p.pos = 4;
+    return { params: [tokens[0].v, tokens[2].v], body: tokens.slice(4) };
   }
+  if (tokens.length >= 2 && tokens[0].v === "(") {
+    const params: string[] = [];
+    let i = 1;
+    while (i < tokens.length && tokens[i].v !== ")") {
+      if (tokens[i].k === "ident") params.push(tokens[i].v);
+      i++;
+    }
+    if (i + 1 < tokens.length && tokens[i + 1].v === "in") {
+      return { params, body: tokens.slice(i + 2) };
+    }
+  }
+  return { params: [], body: tokens };
+}
+
+export function parseViewItems(tokens: Tok[], diags: Diagnostic[]): ViewItems {
+  const { params, body } = splitClosureParams(tokens);
+  const p = new Parser(body, diags);
 
   const items: ViewItem[] = [];
   while (!p.eof()) {
@@ -1258,6 +1308,8 @@ export function parseProgram(source: string): Program {
   const p = new Parser(toks, diagnostics);
 
   const structs = new Map<string, StructDecl>();
+  const enums = new Map<string, EnumDecl>();
+  const extensions = new Map<string, MemberDecl[]>();
   const globals: Stmt[] = [];
   let previewItems: ViewItem[] | null = null;
 
@@ -1303,12 +1355,22 @@ export function parseProgram(source: string): Program {
       const name = nameTok.k === "ident" ? nameTok.v : "";
       while (!p.eof() && !p.at("{")) p.next();
       const inner = p.readBraceBlock() ?? [];
-      const target = structs.get(name);
-      if (target) target.members.push(...parseMembers(inner, diagnostics));
+      if (name) {
+        const members = parseMembers(inner, diagnostics);
+        const existing = extensions.get(name);
+        if (existing) existing.push(...members);
+        else extensions.set(name, members);
+      }
       continue;
     }
 
-    if (t.k === "keyword" && (t.v === "enum" || t.v === "protocol" || t.v === "actor")) {
+    if (t.k === "keyword" && t.v === "enum") {
+      const decl = p.parseEnumDecl();
+      enums.set(decl.name, decl);
+      continue;
+    }
+
+    if (t.k === "keyword" && (t.v === "protocol" || t.v === "actor")) {
       p.next();
       while (!p.eof() && !p.at("{")) p.next();
       p.readBraceBlock();
@@ -1336,6 +1398,18 @@ export function parseProgram(source: string): Program {
     if (p.pos === before) p.next();
   }
 
+  // Attach same-file extensions (including forward references) and keep
+  // unresolved ones so multi-file `interpret()` can merge them.
+  for (const [name, members] of [...extensions]) {
+    const target = structs.get(name);
+    if (!target) continue;
+    target.members.push(...members);
+    if (!target.isApp && members.some((m) => m.k === "body")) {
+      target.isView = true;
+    }
+    extensions.delete(name);
+  }
+
   // Choose the entry point the same way Xcode's canvas does.
   let entry: EntryPoint = { kind: "none" };
   if (previewItems && previewItems.length > 0) {
@@ -1361,7 +1435,7 @@ export function parseProgram(source: string): Program {
     }
   }
 
-  return { structs, globals, entry, diagnostics };
+  return { structs, enums, extensions, globals, entry, diagnostics };
 }
 
 /** Pull the view items out of `WindowGroup { ContentView() }`. */

@@ -16,6 +16,8 @@ export interface ClosureVal {
   t: "closure";
   params: string[];
   block?: Block;
+  /** Pre-parsed body statements (used when a trailing closure header was stripped). */
+  stmts?: Stmt[];
   env: Env;
   name?: string;
   /** Native implementation for builtins and computed properties. */
@@ -257,6 +259,12 @@ export interface EvalHost {
   bump(): void;
   /** Construct a user-declared struct/model value. */
   constructStruct?(name: string, args: EvaluatedArg[]): Value | undefined;
+  /** Return `.allCases` for a `CaseIterable` enum, if declared. */
+  enumAllCases?(typeName: string): Value[] | undefined;
+  /** Return `.rawValue` for an enum case, if declared with a raw type. */
+  enumRawValue?(typeName: string | undefined, caseName: string): Value | undefined;
+  /** Construct an enum case from `Enum(rawValue:)`; returns `undefined` if not an enum. */
+  enumFromRawValue?(typeName: string, rawValue: Value): Value | undefined;
 }
 
 export class ExecLimitError extends Error {
@@ -331,8 +339,7 @@ function execStmt(stmt: Stmt, env: Env, host: EvalHost): Flow {
 
     case "assign": {
       const value = evalExpr(stmt.value, env, host);
-      assignTo(stmt.target, stmt.op, value, env, host);
-      host.bump();
+      if (!assignTo(stmt.target, stmt.op, value, env, host)) host.bump();
       return null;
     }
 
@@ -349,6 +356,28 @@ function execStmt(stmt: Stmt, env: Env, host: EvalHost): Flow {
       if (stmt.else) {
         const scope = new Env(env);
         return execStmts(stmt.else, scope, host);
+      }
+      return null;
+    }
+
+    case "guard": {
+      const scope = new Env(env);
+      const bound: [string, Value][] = [];
+      for (const clause of stmt.clauses) {
+        if (clause.k === "bind") {
+          const val = evalExpr(clause.value, scope, host);
+          if (isNil(val)) {
+            return execStmts(stmt.else, new Env(env), host);
+          }
+          const cloned = cloneValue(val);
+          scope.declare(clause.name, cloned);
+          bound.push([clause.name, cloned]);
+        } else if (!truthy(evalExpr(clause.expr, scope, host))) {
+          return execStmts(stmt.else, new Env(env), host);
+        }
+      }
+      for (const [name, val] of bound) {
+        env.declare(name, val);
       }
       return null;
     }
@@ -457,16 +486,21 @@ function assignTo(
   value: Value,
   env: Env,
   host: EvalHost,
-): void {
+): boolean {
   if (target.k === "ident") {
     const name = target.name;
+    const existing = env.lookup(name);
     let next = value;
     if (op !== "=") {
-      const current = env.lookup(name);
+      const current = isBinding(existing) ? existing.get() : existing;
       next = applyBinary(op.slice(0, -1), current ?? null, value);
     }
+    if (isBinding(existing)) {
+      existing.set(cloneValue(next));
+      return true;
+    }
     env.set(name, cloneValue(next));
-    return;
+    return false;
   }
 
   if (target.k === "member") {
@@ -479,7 +513,7 @@ function assignTo(
     if (isStruct(obj)) {
       obj.env.set(target.name, cloneValue(next));
     }
-    return;
+    return false;
   }
 
   if (target.k === "subscript") {
@@ -491,6 +525,7 @@ function assignTo(
       // Strings are immutable; ignore.
     }
   }
+  return false;
 }
 
 /* ────────────────────────────── Expressions ────────────────────────────── */
@@ -509,6 +544,8 @@ export function evalExpr(expr: Expr, env: Env, host: EvalHost): Value {
       return evalIdent(expr.name, env, host);
     case "binding": {
       const name = expr.name;
+      const existing = env.lookup(name);
+      if (isBinding(existing)) return existing;
       return {
         t: "binding",
         name,
@@ -598,27 +635,34 @@ export function evalExpr(expr: Expr, env: Env, host: EvalHost): Value {
   }
 }
 
-let warnedNames = new Set<string>();
+const warnedByHost = new WeakMap<EvalHost, Set<string>>();
 
 function evalIdent(name: string, env: Env, host: EvalHost): Value {
   const found = env.lookup(name);
   if (found !== undefined) {
     // Computed properties evaluate on access, like Swift.
     if (isClosure(found) && found.computed) return callClosure(found, [], host);
+    // `@Binding` properties read through to their backing state.
+    if (isBinding(found)) return found.get();
     return found;
   }
 
   if (/^[A-Z]/.test(name)) return { t: "type", name };
 
-  if (!warnedNames.has(name)) {
-    warnedNames.add(name);
+  let seen = warnedByHost.get(host);
+  if (!seen) {
+    seen = new Set();
+    warnedByHost.set(host, seen);
+  }
+  if (!seen.has(name)) {
+    seen.add(name);
     host.warn(`Unknown identifier '${name}' — treated as nil.`, 0, 0);
   }
   return null;
 }
 
-export function resetWarnings(): void {
-  warnedNames = new Set();
+export function resetWarnings(host?: EvalHost): void {
+  if (host) warnedByHost.delete(host);
 }
 
 function evalString(parts: StringPartAst[], env: Env, host: EvalHost): string {
@@ -633,10 +677,42 @@ function evalString(parts: StringPartAst[], env: Env, host: EvalHost): string {
 /* ────────────────────────────── Member access ────────────────────────────── */
 
 function evalMember(obj: Value, name: string, host: EvalHost): Value {
+  if (isBinding(obj)) {
+    const initial = obj.get();
+    if (isStruct(initial)) {
+      return {
+        t: "binding",
+        name: `${obj.name}.${name}`,
+        get: () => {
+          const cur = obj.get();
+          return isStruct(cur) ? unbox(cur.env.lookup(name) ?? null) : null;
+        },
+        set: (value) => {
+          const cur = obj.get();
+          if (!isStruct(cur)) return;
+          const current = cur.env.lookup(name);
+          const n = numOf(value);
+          const next = isDoubleVal(current) && n !== undefined ? boxDouble(n) : value;
+          if (cur.env.set(name, next)) host.bump();
+        },
+      };
+    }
+    return evalMember(initial, name, host);
+  }
   if (isImplicit(obj)) {
+    if (name === "rawValue" && obj.path.length >= 1) {
+      const typeName = obj.path.length >= 2 ? obj.path[obj.path.length - 2] : undefined;
+      const caseName = obj.path[obj.path.length - 1];
+      const raw = host.enumRawValue?.(typeName, caseName);
+      if (raw !== undefined) return raw;
+    }
     return { t: "implicit", path: [...obj.path, name] };
   }
   if (isType(obj)) {
+    if (name === "allCases") {
+      const all = host.enumAllCases?.(obj.name);
+      if (all !== undefined) return all;
+    }
     return { t: "implicit", path: [obj.name, name] };
   }
   if (isStruct(obj)) {
@@ -656,6 +732,8 @@ function evalMember(obj: Value, name: string, host: EvalHost): Value {
         return obj.length > 0 ? obj[0] : null;
       case "last":
         return obj.length > 0 ? obj[obj.length - 1] : null;
+      case "indices":
+        return { t: "range", lo: 0, hi: obj.length, closed: false };
       default:
         return null;
     }
@@ -829,21 +907,33 @@ function callBuiltin(name: string, args: EvaluatedArg[], host: EvalHost): Value 
         const template = typeof formatArg.value === "string" ? formatArg.value : swiftDescription(formatArg.value);
         const rest = args.filter((a) => a !== formatArg).map((a) => a.value);
         let idx = 0;
-        return template.replace(/%(%|(?:\.(\d+))?(?:ll|l)?([@sdiufFeEgG]))/g, (_match, spec: string, prec: string | undefined, kind: string | undefined) => {
-          if (spec === "%") return "%";
-          const arg = rest[idx++];
-          if (kind === "d" || kind === "i" || kind === "u") {
-            const n = numOf(arg) ?? Number(arg ?? 0);
-            return String(Number.isFinite(n) ? Math.trunc(n) : 0);
-          }
-          if (kind === "f" || kind === "F" || kind === "e" || kind === "E" || kind === "g" || kind === "G") {
-            const n = numOf(arg) ?? Number(arg ?? 0);
-            const digits = prec !== undefined ? Number(prec) : 6;
-            if (!Number.isFinite(n)) return String(n);
-            return kind === "e" || kind === "E" ? n.toExponential(digits) : n.toFixed(digits);
-          }
-          return swiftDescription(arg);
-        });
+        return template.replace(
+          /%(%|([-+ 0]?)(\d+)?(?:\.(\d+))?(?:ll|l)?([@sdiufFeEgG]))/g,
+          (_match, spec: string, flag: string | undefined, widthStr: string | undefined, prec: string | undefined, kind: string | undefined) => {
+            if (spec === "%") return "%";
+            const arg = rest[idx++];
+            const pad = (text: string, numeric: boolean): string => {
+              const width = widthStr ? Number(widthStr) : 0;
+              if (!width || text.length >= width) return text;
+              if (flag === "-") return text.padEnd(width, " ");
+              if (flag === "0" && numeric && text.startsWith("-")) {
+                return `-${text.slice(1).padStart(width - 1, "0")}`;
+              }
+              return text.padStart(width, flag === "0" && numeric ? "0" : " ");
+            };
+            if (kind === "d" || kind === "i" || kind === "u") {
+              const n = numOf(arg) ?? Number(arg ?? 0);
+              return pad(String(Number.isFinite(n) ? Math.trunc(n) : 0), true);
+            }
+            if (kind === "f" || kind === "F" || kind === "e" || kind === "E" || kind === "g" || kind === "G") {
+              const n = numOf(arg) ?? Number(arg ?? 0);
+              const digits = prec !== undefined ? Number(prec) : 6;
+              if (!Number.isFinite(n)) return String(n);
+              return pad(kind === "e" || kind === "E" ? n.toExponential(digits) : n.toFixed(digits), true);
+            }
+            return pad(swiftDescription(arg), false);
+          },
+        );
       }
       return swiftDescription(v);
     }
@@ -928,6 +1018,13 @@ function constructType(
     }
     default:
       break;
+  }
+
+  // Enum `init?(rawValue:)` lookup.
+  const rawArg = args.find((a) => a.label === "rawValue");
+  if (rawArg) {
+    const resolved = host.enumFromRawValue?.(name, rawArg.value);
+    if (resolved !== undefined) return resolved;
   }
 
   // User-declared model structs are constructed by the runtime.
@@ -1032,17 +1129,26 @@ function callMethod(
   const closureArg = (): ClosureVal | null => {
     const direct = args.find((a) => isClosure(a.value))?.value;
     if (isClosure(direct)) return direct;
-    if (trailing) return { t: "closure", params: [], block: trailing, env };
+    if (trailing) {
+      const { params, stmts } = trailing.asClosure();
+      return { t: "closure", params, block: trailing, stmts, env };
+    }
     return null;
   };
 
   if (Array.isArray(obj)) {
     const arr = obj;
     switch (name) {
-      case "append":
-        if (args.length > 0) arr.push(cloneValue(args[0].value));
+      case "append": {
+        const contents = args.find((a) => a.label === "contentsOf")?.value;
+        if (Array.isArray(contents)) {
+          arr.push(...contents.map(cloneValue));
+        } else if (args.length > 0) {
+          arr.push(cloneValue(args[0].value));
+        }
         host.bump();
         return null;
+      }
       case "insert": {
         const element = args[0]?.value ?? null;
         const at = args.find((a) => a.label === "at")?.value;
@@ -1051,26 +1157,37 @@ function callMethod(
         host.bump();
         return null;
       }
-      case "removeLast":
-        arr.pop();
+      case "removeLast": {
+        const removed = arr.pop();
         host.bump();
-        return null;
-      case "removeFirst":
-        arr.shift();
+        return removed ?? null;
+      }
+      case "removeFirst": {
+        const removed = arr.shift();
         host.bump();
-        return null;
+        return removed ?? null;
+      }
       case "remove": {
         const at = args.find((a) => a.label === "at")?.value ?? args[0]?.value;
         if (typeof at === "number") {
-          arr.splice(at, 1);
+          const [removed] = arr.splice(at, 1);
           host.bump();
+          return removed ?? null;
         }
         return null;
       }
-      case "removeAll":
-        arr.length = 0;
+      case "removeAll": {
+        const fn = closureArg();
+        if (fn) {
+          for (let i = arr.length - 1; i >= 0; i--) {
+            if (truthy(callClosure(fn, [{ value: arr[i] }], host))) arr.splice(i, 1);
+          }
+        } else {
+          arr.length = 0;
+        }
         host.bump();
         return null;
+      }
       case "removeAllWhere":
         return null;
       case "contains": {
@@ -1080,6 +1197,11 @@ function callMethod(
         return arr.some((item) => swiftEquals(item, target));
       }
       case "firstIndex": {
+        const fn = closureArg();
+        if (fn) {
+          const index = arr.findIndex((item) => truthy(callClosure(fn, [{ value: item }], host)));
+          return index >= 0 ? index : null;
+        }
         const of = args.find((a) => a.label === "of")?.value;
         const index = arr.findIndex((item) => swiftEquals(item, of));
         return index >= 0 ? index : null;
@@ -1148,6 +1270,23 @@ function callMethod(
         if (fn) return arr.find((item) => truthy(callClosure(fn, [{ value: item }], host))) ?? null;
         return arr[0] ?? null;
       }
+      case "prefix": {
+        const n = numOf(args[0]?.value ?? null);
+        return n !== undefined ? arr.slice(0, Math.max(0, n)) : [...arr];
+      }
+      case "suffix": {
+        const n = numOf(args[0]?.value ?? null);
+        if (n === undefined) return [...arr];
+        return n <= 0 ? [] : arr.slice(-n);
+      }
+      case "dropFirst": {
+        const n = numOf(args[0]?.value ?? null) ?? 1;
+        return arr.slice(Math.max(0, n));
+      }
+      case "dropLast": {
+        const n = numOf(args[0]?.value ?? null) ?? 1;
+        return n <= 0 ? [...arr] : arr.slice(0, -n);
+      }
       default:
         return null;
     }
@@ -1178,12 +1317,15 @@ function callMethod(
       }
       case "suffix": {
         const n = args[0]?.value;
-        return typeof n === "number" ? obj.slice(-n) : obj;
+        if (typeof n !== "number") return obj;
+        return n <= 0 ? "" : obj.slice(-n);
       }
       case "dropFirst":
-        return obj.slice(typeof args[0]?.value === "number" ? (args[0].value as number) : 1);
-      case "dropLast":
-        return obj.slice(0, typeof args[0]?.value === "number" ? -(args[0].value as number) : -1);
+        return obj.slice(typeof args[0]?.value === "number" ? Math.max(0, args[0].value as number) : 1);
+      case "dropLast": {
+        const n = typeof args[0]?.value === "number" ? (args[0].value as number) : 1;
+        return n <= 0 ? obj : obj.slice(0, -n);
+      }
       case "trimmingCharacters":
         return obj.trim();
       case "split": {
@@ -1464,7 +1606,14 @@ export function callClosure(
     if (!fn.params.includes(`$${index}`)) scope.declare(`$${index}`, arg.value);
   });
 
-  const flow = execStmts(fn.block.asStatements(), scope, host);
+  const stmts = fn.stmts ?? fn.block.asStatements();
+  if (stmts.length > 0 && stmts[stmts.length - 1].k === "expr") {
+    const flow = execStmts(stmts.slice(0, -1), scope, host);
+    if (flow && flow.type === "return") return flow.value;
+    const last = stmts[stmts.length - 1] as Extract<Stmt, { k: "expr" }>;
+    return evalExpr(last.expr, scope, host);
+  }
+  const flow = execStmts(stmts, scope, host);
   if (flow && flow.type === "return") return flow.value;
   return null;
 }
@@ -1497,8 +1646,8 @@ function applyBinary(op: string, left: Value, right: Value): Value {
       if (typeof left === "string" || typeof right === "string") {
         return swiftDescription(left) + swiftDescription(right);
       }
-      if (isImplicit(left) && left.path[0] === "now" && bothNumbers) return right;
-      if (isImplicit(right) && right.path[0] === "now" && bothNumbers) return left;
+      if (isImplicit(left) && left.path[0] === "now" && rn !== undefined) return right;
+      if (isImplicit(right) && right.path[0] === "now" && ln !== undefined) return left;
       return swiftDescription(left) + swiftDescription(right);
     }
     case "-": {

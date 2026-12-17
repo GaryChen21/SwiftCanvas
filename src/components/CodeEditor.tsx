@@ -4,7 +4,7 @@ import { SWIFT_LANGUAGE_ID, swiftMonarchLanguage, xcodeDarkTheme } from "../util
 import type { Diagnostic } from "../utils/swift/lexer";
 import type { editor as MonacoEditor } from "monaco-editor";
 
-let swiftRegistered = false;
+const registeredMonacos = new WeakSet<Monaco>();
 
 export interface MonacoEditorHandle {
   getInstance: () => MonacoEditor.IStandaloneCodeEditor | null;
@@ -12,6 +12,7 @@ export interface MonacoEditorHandle {
   getValue: () => string;
   focus: () => void;
   revealLine: (line: number) => void;
+  insertSnippet: (text: string) => void;
 }
 
 export interface CodeEditorProps {
@@ -44,13 +45,19 @@ const CodeEditor = React.forwardRef<MonacoEditorHandle, CodeEditorProps>(
   ) {
     const instanceRef = React.useRef<MonacoEditor.IStandaloneCodeEditor | null>(null);
     const monacoRef = React.useRef<Monaco | null>(null);
+    const disposablesRef = React.useRef<{ dispose: () => void }[]>([]);
+    const [editorReady, setEditorReady] = React.useState(false);
+    const onChangeCbRef = React.useRef(onChange);
+    onChangeCbRef.current = onChange;
     const cursorCbRef = React.useRef(onCursorChange);
     cursorCbRef.current = onCursorChange;
 
     const handleBeforeMount: BeforeMount = (monaco) => {
-      if (swiftRegistered) return;
-      swiftRegistered = true;
-      monaco.languages.register({ id: SWIFT_LANGUAGE_ID });
+      if (registeredMonacos.has(monaco)) return;
+      registeredMonacos.add(monaco);
+      if (!monaco.languages.getLanguages().some((lang) => lang.id === SWIFT_LANGUAGE_ID)) {
+        monaco.languages.register({ id: SWIFT_LANGUAGE_ID });
+      }
       monaco.languages.setMonarchTokensProvider(SWIFT_LANGUAGE_ID, swiftMonarchLanguage);
       monaco.languages.setLanguageConfiguration(SWIFT_LANGUAGE_ID, {
         comments: { lineComment: "//", blockComment: ["/*", "*/"] },
@@ -79,11 +86,31 @@ const CodeEditor = React.forwardRef<MonacoEditorHandle, CodeEditorProps>(
     const handleMount: OnMount = (editorInstance, monaco) => {
       instanceRef.current = editorInstance;
       monacoRef.current = monaco;
-      editorInstance.onDidChangeCursorPosition((event) => {
-        cursorCbRef.current?.(event.position.lineNumber, event.position.column);
-      });
+      monaco.editor.setTheme("xcode-dark");
+
+      const emitCursor = () => {
+        const pos = editorInstance.getPosition();
+        if (pos) cursorCbRef.current?.(pos.lineNumber, pos.column);
+      };
+
+      disposablesRef.current.forEach((d) => d.dispose());
+      disposablesRef.current = [
+        editorInstance.onDidChangeCursorPosition((event) => {
+          cursorCbRef.current?.(event.position.lineNumber, event.position.column);
+        }),
+        editorInstance.onDidChangeModel(emitCursor),
+      ];
+      emitCursor();
+      setEditorReady(true);
       onMount?.(editorInstance);
     };
+
+    React.useEffect(() => {
+      return () => {
+        disposablesRef.current.forEach((d) => d.dispose());
+        disposablesRef.current = [];
+      };
+    }, []);
 
     // Sync Swift diagnostics into inline Monaco markers (squiggles + gutter).
     React.useEffect(() => {
@@ -115,7 +142,11 @@ const CodeEditor = React.forwardRef<MonacoEditorHandle, CodeEditorProps>(
         };
       });
       monaco.editor.setModelMarkers(model, "swiftcanvas", markers);
-    }, [diagnostics, language, path]);
+    }, [diagnostics, language, path, editorReady]);
+
+    const handleChange = React.useCallback((next: string | undefined) => {
+      if (next !== undefined) onChangeCbRef.current?.(next);
+    }, []);
 
     React.useImperativeHandle(ref, () => ({
       getInstance: () => instanceRef.current,
@@ -130,6 +161,18 @@ const CodeEditor = React.forwardRef<MonacoEditorHandle, CodeEditorProps>(
         ed.setPosition({ lineNumber: clamped, column: 1 });
         ed.focus();
       },
+      insertSnippet: (text: string) => {
+        const ed = instanceRef.current;
+        if (!ed) return;
+        ed.focus();
+        const selection = ed.getSelection();
+        if (selection) {
+          ed.executeEdits("snippet-library", [
+            { range: selection, text, forceMoveMarkers: true },
+          ]);
+          ed.pushUndoStop();
+        }
+      },
     }));
 
     return (
@@ -137,14 +180,11 @@ const CodeEditor = React.forwardRef<MonacoEditorHandle, CodeEditorProps>(
         height="100%"
         path={path}
         language={language}
-        defaultValue={value}
         value={value}
         theme="xcode-dark"
         beforeMount={handleBeforeMount}
         onMount={handleMount}
-        onChange={(next) => {
-          if (next !== undefined) onChange?.(next);
-        }}
+        onChange={handleChange}
         options={{
           readOnly,
           minimap: { enabled: minimap },

@@ -108,29 +108,32 @@ function loadSavedTree(): ProjectNode {
   return PROJECT_TREE;
 }
 
+function loadInitialProject(): { tree: ProjectNode; initialFileId: string | null } {
+  const tree = loadSavedTree();
+  const initialFileId = findNode(tree, DEFAULT_SELECTED_FILE)
+    ? DEFAULT_SELECTED_FILE
+    : firstFileId(tree);
+  return { tree, initialFileId };
+}
+
 /**
  * Owns the mutable Xcode project: nested tree, folder expansion, selection,
  * open editor tabs, and the active editor file. All tree updates are immutable
  * and persisted to localStorage.
  */
 export function useProject(): ProjectState {
-  const [tree, setTree] = React.useState<ProjectNode>(loadSavedTree);
+  const [initial] = React.useState(loadInitialProject);
+  const [tree, setTree] = React.useState<ProjectNode>(initial.tree);
   const [expandedIds, setExpandedIds] = React.useState<Set<string>>(
     () => new Set(DEFAULT_EXPANDED_FOLDERS),
   );
-  const [selectedNodeId, setSelectedNodeId] = React.useState(() => {
-    const initial = loadSavedTree();
-    return findNode(initial, DEFAULT_SELECTED_FILE) ? DEFAULT_SELECTED_FILE : (firstFileId(initial) ?? initial.id);
-  });
-  const [activeFileId, setActiveFileId] = React.useState(() => {
-    const initial = loadSavedTree();
-    return findNode(initial, DEFAULT_SELECTED_FILE) ? DEFAULT_SELECTED_FILE : (firstFileId(initial) ?? "");
-  });
-  const [openTabIds, setOpenTabIds] = React.useState<string[]>(() => {
-    const initial = loadSavedTree();
-    const first = findNode(initial, DEFAULT_SELECTED_FILE) ? DEFAULT_SELECTED_FILE : firstFileId(initial);
-    return first ? [first] : [];
-  });
+  const [selectedNodeId, setSelectedNodeId] = React.useState(
+    initial.initialFileId ?? initial.tree.id,
+  );
+  const [activeFileId, setActiveFileId] = React.useState(initial.initialFileId ?? "");
+  const [openTabIds, setOpenTabIds] = React.useState<string[]>(
+    initial.initialFileId ? [initial.initialFileId] : [],
+  );
 
   // Debounced persistence to localStorage.
   React.useEffect(() => {

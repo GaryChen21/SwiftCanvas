@@ -56,9 +56,58 @@ const IDEWorkspace: React.FC<IDEWorkspaceProps> = ({
   const [cursor, setCursor] = React.useState<{ line: number; column: number }>({ line: 1, column: 1 });
 
   // Resizable pane dimensions (in px).
+  const workspaceRef = React.useRef<HTMLDivElement>(null);
+  const [workspaceWidth, setWorkspaceWidth] = React.useState(() =>
+    typeof window !== "undefined" ? window.innerWidth : 1280,
+  );
   const [navWidth, setNavWidth] = React.useState(248);
   const [canvasWidth, setCanvasWidth] = React.useState(440);
   const [debugHeight, setDebugHeight] = React.useState(148);
+
+  React.useEffect(() => {
+    const el = workspaceRef.current;
+    if (!el || typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver((entries) => {
+      const width = entries[0]?.contentRect.width;
+      if (width && width > 0) setWorkspaceWidth(width);
+    });
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, []);
+
+  // Clamp side panes on narrow windows (e.g. 1080x680) so the editor stays usable.
+  const MIN_EDITOR_WIDTH = 280;
+  const MIN_NAV_WIDTH = 180;
+  const MIN_CANVAS_WIDTH = 260;
+  const INSPECTOR_WIDTH = 250;
+  const splitterTotal = (showNavigator ? 3 : 0) + (showCanvas ? 3 : 0);
+  const inspectorTotal = showInspector ? INSPECTOR_WIDTH : 0;
+
+  let effectiveNavWidth = showNavigator ? navWidth : 0;
+  let effectiveCanvasWidth = showCanvas ? canvasWidth : 0;
+  const deficit =
+    effectiveNavWidth + effectiveCanvasWidth + inspectorTotal + splitterTotal + MIN_EDITOR_WIDTH - workspaceWidth;
+  if (deficit > 0) {
+    let remaining = deficit;
+    if (showCanvas) {
+      const shrinkCanvas = Math.min(remaining, Math.max(0, effectiveCanvasWidth - MIN_CANVAS_WIDTH));
+      effectiveCanvasWidth -= shrinkCanvas;
+      remaining -= shrinkCanvas;
+    }
+    if (showNavigator && remaining > 0) {
+      const shrinkNav = Math.min(remaining, Math.max(0, effectiveNavWidth - MIN_NAV_WIDTH));
+      effectiveNavWidth -= shrinkNav;
+    }
+  }
+
+  const maxNavDrag = Math.max(
+    MIN_NAV_WIDTH,
+    Math.min(420, workspaceWidth - effectiveCanvasWidth - inspectorTotal - splitterTotal - MIN_EDITOR_WIDTH),
+  );
+  const maxCanvasDrag = Math.max(
+    MIN_CANVAS_WIDTH,
+    Math.min(760, workspaceWidth - effectiveNavWidth - inspectorTotal - splitterTotal - MIN_EDITOR_WIDTH),
+  );
 
   const startHorizontalDrag = (
     event: React.MouseEvent,
@@ -151,6 +200,10 @@ const IDEWorkspace: React.FC<IDEWorkspaceProps> = ({
     editorRef.current?.revealLine(line);
   }, []);
 
+  const handleInsertSnippet = React.useCallback((code: string) => {
+    editorRef.current?.insertSnippet(code);
+  }, []);
+
   // Xcode-style keyboard shortcuts.
   React.useEffect(() => {
     const handler = (event: KeyboardEvent) => {
@@ -222,14 +275,16 @@ const IDEWorkspace: React.FC<IDEWorkspaceProps> = ({
         device={device}
         onSelectDevice={setDevice}
         onQuickOpen={() => setQuickOpen(true)}
+        onInsertSnippet={handleInsertSnippet}
+        canInsertSnippet={Boolean(activeFile)}
       />
 
-      <div className="flex min-h-0 flex-1 overflow-hidden">
+      <div ref={workspaceRef} className="flex min-h-0 flex-1 overflow-hidden">
         {showNavigator && (
           <>
             <ProjectNavigator
               project={project}
-              width={navWidth}
+              width={effectiveNavWidth}
               diagnostics={diagnostics}
               onRevealLine={handleRevealLine}
             />
@@ -237,7 +292,7 @@ const IDEWorkspace: React.FC<IDEWorkspaceProps> = ({
               role="separator"
               aria-orientation="vertical"
               aria-label="Resize navigator"
-              onMouseDown={(e) => startHorizontalDrag(e, navWidth, 180, 420, 1, setNavWidth)}
+              onMouseDown={(e) => startHorizontalDrag(e, effectiveNavWidth, MIN_NAV_WIDTH, maxNavDrag, 1, setNavWidth)}
               className="w-[3px] shrink-0 cursor-col-resize bg-transparent transition-colors hover:bg-[#0a84ff]/70"
             />
           </>
@@ -357,12 +412,12 @@ const IDEWorkspace: React.FC<IDEWorkspaceProps> = ({
               role="separator"
               aria-orientation="vertical"
               aria-label="Resize preview canvas"
-              onMouseDown={(e) => startHorizontalDrag(e, canvasWidth, 280, 760, -1, setCanvasWidth)}
+              onMouseDown={(e) => startHorizontalDrag(e, effectiveCanvasWidth, MIN_CANVAS_WIDTH, maxCanvasDrag, -1, setCanvasWidth)}
               className="w-[3px] shrink-0 cursor-col-resize bg-black/50 transition-colors hover:bg-[#0a84ff]/70"
             />
             <section
               className="flex h-full min-h-0 shrink-0 flex-col"
-              style={{ width: canvasWidth }}
+              style={{ width: effectiveCanvasWidth }}
             >
               <div className="flex h-[28px] shrink-0 items-center justify-between gap-2 border-b border-black/40 bg-[#2a2a2e] px-3">
                 <div className="flex min-w-0 items-center gap-1.5 text-[11px]">

@@ -32,7 +32,15 @@ const QuickOpen: React.FC<QuickOpenProps> = ({ tree, onSelect, onClose }) => {
 
   React.useEffect(() => {
     inputRef.current?.focus();
-  }, []);
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        event.preventDefault();
+        onClose();
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [onClose]);
 
   React.useEffect(() => {
     setActiveIndex(0);

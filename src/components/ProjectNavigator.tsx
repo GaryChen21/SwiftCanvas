@@ -81,6 +81,7 @@ interface TreeRowProps {
   node: ProjectNode;
   depth: number;
   project: ProjectState;
+  forceExpand?: boolean;
   renamingId: string | null;
   onStartRename: (id: string) => void;
   onCommitRename: (id: string, name: string) => void;
@@ -92,6 +93,7 @@ const TreeRow: React.FC<TreeRowProps> = ({
   node,
   depth,
   project,
+  forceExpand = false,
   renamingId,
   onStartRename,
   onCommitRename,
@@ -100,13 +102,13 @@ const TreeRow: React.FC<TreeRowProps> = ({
 }) => {
   const isFolder = node.kind === "folder";
   const hasChildren = isFolder && (node.children?.length ?? 0) > 0;
-  const isOpen = isFolder && project.expandedIds.has(node.id);
+  const isOpen = isFolder && (forceExpand || project.expandedIds.has(node.id));
   const isSelected = project.selectedNodeId === node.id;
   const isRenaming = renamingId === node.id;
 
   const activate = () => {
     project.selectNode(node);
-    if (isFolder && hasChildren) project.toggleFolder(node.id);
+    if (isFolder && hasChildren && !forceExpand) project.toggleFolder(node.id);
   };
 
   const handleKeyDown = (event: React.KeyboardEvent<HTMLDivElement>) => {
@@ -165,7 +167,7 @@ const TreeRow: React.FC<TreeRowProps> = ({
           aria-label={hasChildren ? (isOpen ? "Collapse folder" : "Expand folder") : undefined}
           onClick={(event) => {
             event.stopPropagation();
-            if (hasChildren) project.toggleFolder(node.id);
+            if (hasChildren && !forceExpand) project.toggleFolder(node.id);
           }}
           className={`flex h-3.5 w-3.5 shrink-0 items-center justify-center rounded-sm ${
             hasChildren ? "hover:bg-white/10" : "cursor-default"
@@ -213,6 +215,7 @@ const TreeRow: React.FC<TreeRowProps> = ({
               node={child}
               depth={depth + 1}
               project={project}
+              forceExpand={forceExpand}
               renamingId={renamingId}
               onStartRename={onStartRename}
               onCommitRename={onCommitRename}
@@ -361,10 +364,15 @@ const ProjectNavigator: React.FC<ProjectNavigatorProps> = ({
   const menuNode = menu ? findNode(project.tree, menu.nodeId) : null;
   const menuIsRoot = menuNode?.id === project.tree.id;
 
+  const trimmedFilter = filter.trim();
+  const hasFilter = trimmedFilter.length > 0;
+
   const visibleTree = React.useMemo(
-    () => (filter.trim() ? (filterTree(project.tree, filter.trim()) ?? { ...project.tree, children: [] }) : project.tree),
-    [project.tree, filter],
+    () => (hasFilter ? (filterTree(project.tree, trimmedFilter) ?? { ...project.tree, children: [] }) : project.tree),
+    [project.tree, hasFilter, trimmedFilter],
   );
+
+  const hasFilterMatches = !hasFilter || (visibleTree.children?.length ?? 0) > 0;
 
   const searchMatches = React.useMemo(() => {
     const q = findQuery.trim().toLowerCase();
@@ -480,16 +488,23 @@ const ProjectNavigator: React.FC<ProjectNavigatorProps> = ({
             aria-label="Project files"
             className="xcode-scroll min-h-0 flex-1 overflow-x-hidden overflow-y-auto py-1.5"
           >
-            <TreeRow
-              node={visibleTree}
-              depth={0}
-              project={project}
-              renamingId={renamingId}
-              onStartRename={startRename}
-              onCommitRename={commitRename}
-              onCancelRename={() => setRenamingId(null)}
-              onOpenMenu={openMenu}
-            />
+            {hasFilterMatches ? (
+              <TreeRow
+                node={visibleTree}
+                depth={0}
+                project={project}
+                forceExpand={hasFilter}
+                renamingId={renamingId}
+                onStartRename={startRename}
+                onCommitRename={commitRename}
+                onCancelRename={() => setRenamingId(null)}
+                onOpenMenu={openMenu}
+              />
+            ) : (
+              <div className="px-3 py-6 text-center text-[11px] text-xcode-textDim/75">
+                No files matching "{trimmedFilter}".
+              </div>
+            )}
           </div>
 
           {/* Xcode bottom filter bar */}
@@ -514,7 +529,9 @@ const ProjectNavigator: React.FC<ProjectNavigatorProps> = ({
               </button>
             )}
             <span className="shrink-0 text-[9.5px] tabular-nums text-xcode-textDim/60">
-              {countProjectFiles(project.tree)}
+              {hasFilter
+                ? `${countProjectFiles(visibleTree)}/${countProjectFiles(project.tree)}`
+                : countProjectFiles(project.tree)}
             </span>
           </div>
         </>

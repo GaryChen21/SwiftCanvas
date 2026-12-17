@@ -11,7 +11,7 @@
  *  - `.sheet` / `.alert` presentation, `.toolbar`, `.tabItem`
  */
 
-import type { ArgExpr, ModifierExpr, Stmt, StructDecl, ViewExpr, ViewItem } from "./ast.ts";
+import type { ArgExpr, MemberDecl, ModifierExpr, Stmt, StructDecl, ViewExpr, ViewItem } from "./ast.ts";
 import {
   Env,
   evalExpr,
@@ -38,8 +38,8 @@ import {
   type EvalHost,
   type Value,
 } from "./evaluator.ts";
-import type { Diagnostic } from "./lexer.ts";
-import { parseProgram, parseStatements, parseViewItems, type Parser } from "./parser.ts";
+import { splitStringLiteral, type Diagnostic, type Tok } from "./lexer.ts";
+import { parseProgram, parseStatements, parseViewItems, splitClosureParams, type Parser } from "./parser.ts";
 
 /* ────────────────────────────── Rendered tree ────────────────────────────── */
 
@@ -195,12 +195,13 @@ export class PreviewRuntime implements EvalHost {
   private sourceText = "";
   private pendingBump = false;
   private building = false;
+  private enumCache = new Map<string, { name: string; raw?: Value }[]>();
 
   constructor(program: ReturnType<typeof parseProgram>, sourceText = "") {
     this.program = program;
     this.sourceText = sourceText;
     this.diagnostics = [...program.diagnostics];
-    resetWarnings();
+    resetWarnings(this);
     const host = this;
     runStatements(program.globals, this.globalEnv, host);
   }
@@ -273,6 +274,62 @@ export class PreviewRuntime implements EvalHost {
 
   setLogHandler(handler: ((message: string) => void) | null): void {
     this.logHandler = handler;
+  }
+
+  private resolveEnumCases(typeName: string): { name: string; raw?: Value }[] | undefined {
+    const cached = this.enumCache.get(typeName);
+    if (cached) return cached;
+    const decl = this.program.enums.get(typeName);
+    if (!decl) return undefined;
+    const isString = decl.rawType === "String" || decl.rawType === "Character";
+    const isNumeric =
+      decl.rawType === "Int" ||
+      decl.rawType === "Double" ||
+      decl.rawType === "Float" ||
+      decl.rawType === "CGFloat";
+    let nextNum = 0;
+    const resolved = decl.cases.map((c) => {
+      if (c.rawValue) {
+        const val = evalExpr(c.rawValue, this.globalEnv, this);
+        const n = numOf(val);
+        if (isNumeric && n !== undefined) nextNum = n + 1;
+        return { name: c.name, raw: val };
+      }
+      if (isString) return { name: c.name, raw: c.name };
+      if (isNumeric) return { name: c.name, raw: nextNum++ };
+      return { name: c.name };
+    });
+    this.enumCache.set(typeName, resolved);
+    return resolved;
+  }
+
+  enumAllCases(typeName: string): Value[] | undefined {
+    const decl = this.program.enums.get(typeName);
+    if (!decl || !decl.conformances.includes("CaseIterable")) return undefined;
+    return decl.cases.map((c) => ({ t: "implicit", path: [typeName, c.name] }));
+  }
+
+  enumRawValue(typeName: string | undefined, caseName: string): Value | undefined {
+    if (typeName) {
+      const cases = this.resolveEnumCases(typeName);
+      return cases?.find((c) => c.name === caseName)?.raw;
+    }
+    let found: Value | undefined;
+    for (const name of this.program.enums.keys()) {
+      const match = this.resolveEnumCases(name)?.find((c) => c.name === caseName && c.raw !== undefined);
+      if (match) {
+        if (found !== undefined) return undefined; // ambiguous unqualified case
+        found = match.raw;
+      }
+    }
+    return found;
+  }
+
+  enumFromRawValue(typeName: string, rawValue: Value): Value | undefined {
+    const cases = this.resolveEnumCases(typeName);
+    if (!cases) return undefined;
+    const match = cases.find((c) => c.raw !== undefined && swiftEquals(c.raw, rawValue));
+    return match ? { t: "implicit", path: [typeName, match.name] } : null;
   }
 
   constructStruct(name: string, args: EvaluatedArg[]): Value | undefined {
@@ -357,7 +414,8 @@ export class PreviewRuntime implements EvalHost {
     this.diagnostics = [...program.diagnostics];
     this.warned = new Set();
     this.renderModals = [];
-    resetWarnings();
+    this.enumCache.clear();
+    resetWarnings(this);
     runStatements(program.globals, this.globalEnv, this);
     this.version += 1;
     for (const listener of this.listeners) listener();
@@ -701,6 +759,9 @@ export class PreviewRuntime implements EvalHost {
         this.markSeen(instance);
         const node = this.buildInstanceBody(instance);
         node.instance = instance;
+        if (view.modifiers.length > 0) {
+          node.modifiers.push(...this.buildModifiers(view.modifiers, env, path));
+        }
         return [node];
       }
     }
@@ -1118,8 +1179,13 @@ export class PreviewRuntime implements EvalHost {
       const scope = new Env(env);
       const params = trailing.params;
       if (params.length >= 2) {
-        scope.declare(params[0], index);
-        scope.declare(params[1], element);
+        if (Array.isArray(element) && element.length >= 2) {
+          scope.declare(params[0], element[0]);
+          scope.declare(params[1], element[1]);
+        } else {
+          scope.declare(params[0], index);
+          scope.declare(params[1], element);
+        }
       } else if (params.length === 1) {
         scope.declare(params[0], element);
       } else if (Array.isArray(element)) {
@@ -1191,28 +1257,36 @@ export class PreviewRuntime implements EvalHost {
 
       switch (modifier.name) {
         case "onChange": {
+          const performArg = args.find(
+            (a) => isClosure(a.value) && (a.label === "perform" || a.label === undefined),
+          )?.value;
           const lastArg = args.length > 0 ? args[args.length - 1].value : undefined;
-          const block = modifier.trailing ?? (isClosure(lastArg) ? lastArg.block : undefined);
+          const explicitClosure = isClosure(performArg)
+            ? performArg
+            : isClosure(lastArg)
+              ? lastArg
+              : undefined;
+          const block = modifier.trailing ?? explicitClosure?.block;
           if (block) {
             const runWith = (oldVal: Value, newVal: Value) => {
-              const tokens = block.tokens;
               const childEnv = new Env(env);
-              let bodyTokens = tokens;
-              if (tokens.length >= 2 && tokens[0].k === "ident" && tokens[1].v === "in") {
-                childEnv.declare(tokens[0].v, newVal);
-                bodyTokens = tokens.slice(2);
-              } else if (
-                tokens.length >= 4 &&
-                tokens[0].k === "ident" &&
-                tokens[1].v === "," &&
-                tokens[2].k === "ident" &&
-                tokens[3].v === "in"
-              ) {
-                childEnv.declare(tokens[0].v, oldVal);
-                childEnv.declare(tokens[2].v, newVal);
-                bodyTokens = tokens.slice(4);
+              let params: string[];
+              let bodyTokens = block.tokens;
+              if (!modifier.trailing && explicitClosure && explicitClosure.params.length > 0) {
+                params = explicitClosure.params;
               } else {
-                childEnv.declare("$0", newVal);
+                const parsed = splitClosureParams(block.tokens);
+                params = parsed.params;
+                bodyTokens = parsed.body;
+              }
+              if (params.length === 1) {
+                childEnv.declare(params[0], newVal);
+              } else if (params.length >= 2) {
+                childEnv.declare(params[0], oldVal);
+                childEnv.declare(params[1], newVal);
+              } else {
+                const usesSecond = hasShorthandArg(bodyTokens, "1");
+                childEnv.declare("$0", usesSecond ? oldVal : newVal);
                 childEnv.declare("$1", newVal);
               }
               runStatements(parseStatements(bodyTokens, []), childEnv, this);
@@ -1325,6 +1399,17 @@ export class PreviewRuntime implements EvalHost {
 }
 
 /* ────────────────────────────── Helpers ────────────────────────────── */
+
+function hasShorthandArg(tokens: Tok[], index: string): boolean {
+  const re = new RegExp(`\\$${index}\\b`);
+  return tokens.some(
+    (tok, i) =>
+      (tok.k === "op" && tok.v === "$" && tokens[i + 1]?.k === "number" && tokens[i + 1]?.v === index) ||
+      (tok.k === "string" &&
+        tok.v.includes("\\(") &&
+        splitStringLiteral(tok.v).some((part) => part.kind === "expr" && re.test(part.source))),
+  );
+}
 
 /** One recorded `Path { p in … }` drawing command. */
 type PathCommand =
@@ -1659,6 +1744,15 @@ export function interpret(source: string, extraSources: string[] = []): Interpre
     const program = parseProgram(source);
     // Merge declarations from companion Swift files in the project without
     // overriding definitions or entry point from the active file.
+    const pendingExtensions = new Map<string, MemberDecl[]>();
+    const queueExtensions = (exts: Map<string, MemberDecl[]>) => {
+      for (const [name, members] of exts) {
+        const list = pendingExtensions.get(name);
+        if (list) list.push(...members);
+        else pendingExtensions.set(name, [...members]);
+      }
+    };
+    queueExtensions(program.extensions);
     for (const extra of extraSources) {
       if (!extra || extra === source) continue;
       try {
@@ -1668,11 +1762,25 @@ export function interpret(source: string, extraSources: string[] = []): Interpre
             program.structs.set(name, decl);
           }
         }
+        for (const [name, decl] of companion.enums) {
+          if (!program.enums.has(name)) {
+            program.enums.set(name, decl);
+          }
+        }
+        queueExtensions(companion.extensions);
         if (companion.globals.length > 0) {
           program.globals.unshift(...companion.globals);
         }
       } catch {
         // Companion file parse issues should not block previewing the active file.
+      }
+    }
+    for (const [name, members] of pendingExtensions) {
+      const target = program.structs.get(name);
+      if (!target) continue;
+      target.members.push(...members);
+      if (!target.isApp && members.some((m) => m.k === "body")) {
+        target.isView = true;
       }
     }
     runtime = new PreviewRuntime(program, source);

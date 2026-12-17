@@ -19,10 +19,13 @@ export class Block {
   tokens: Tok[];
   /** Cache of the statement parse. */
   private stmtCache?: Stmt[];
+  /** Cache of closure header + statement parse. */
+  private closureCache?: { params: string[]; stmts: Stmt[] };
   /** Cache of the view-builder parse, keyed by "param1,param2". */
   private viewCache = new Map<string, ViewItems>();
 
   statements?: () => Stmt[];
+  closure?: () => { params: string[]; stmts: Stmt[] };
   viewItems?: () => ViewItems;
 
   constructor(tokens: Tok[]) {
@@ -36,6 +39,13 @@ export class Block {
   asStatements(): Stmt[] {
     if (!this.stmtCache) this.stmtCache = this.statements ? this.statements() : [];
     return this.stmtCache;
+  }
+
+  asClosure(): { params: string[]; stmts: Stmt[] } {
+    if (!this.closureCache) {
+      this.closureCache = this.closure ? this.closure() : { params: [], stmts: this.asStatements() };
+    }
+    return this.closureCache;
   }
 
   asViews(): ViewItems {
@@ -83,10 +93,15 @@ export type StringPartAst =
 
 /* ────────────────────────────── Statements ────────────────────────────── */
 
+export type GuardClause =
+  | { k: "cond"; expr: Expr }
+  | { k: "bind"; name: string; mutable: boolean; value: Expr };
+
 export type Stmt =
   | { k: "declare"; name: string; mutable: boolean; value?: Expr }
   | { k: "assign"; target: Expr; op: string; value: Expr }
   | { k: "if"; cond: Expr; then: Stmt[]; else?: Stmt[] }
+  | { k: "guard"; clauses: GuardClause[]; else: Stmt[] }
   | { k: "while"; cond: Expr; body: Stmt[] }
   | { k: "for"; names: string[]; seq: Expr; body: Stmt[] }
   | { k: "switch"; subject: Expr; cases: SwitchCase[]; defaultBody?: Stmt[] }
@@ -166,6 +181,18 @@ export interface StructDecl {
   isApp: boolean;
 }
 
+export interface EnumCase {
+  name: string;
+  rawValue?: Expr;
+}
+
+export interface EnumDecl {
+  name: string;
+  rawType?: string;
+  conformances: string[];
+  cases: EnumCase[];
+}
+
 export type EntryPoint =
   | { kind: "struct"; name: string }
   | { kind: "inline"; items: ViewItem[] }
@@ -173,6 +200,9 @@ export type EntryPoint =
 
 export interface Program {
   structs: Map<string, StructDecl>;
+  enums: Map<string, EnumDecl>;
+  /** Extensions whose target struct was not declared in the same file. */
+  extensions: Map<string, MemberDecl[]>;
   globals: Stmt[];
   entry: EntryPoint;
   diagnostics: Diagnostic[];

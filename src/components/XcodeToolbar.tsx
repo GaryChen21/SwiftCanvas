@@ -21,6 +21,8 @@ export interface XcodeToolbarProps {
   device: DeviceSpec;
   onSelectDevice: (device: DeviceSpec) => void;
   onQuickOpen: () => void;
+  onInsertSnippet: (code: string) => void;
+  canInsertSnippet?: boolean;
 }
 
 async function getWindow() {
@@ -120,6 +122,194 @@ const MenuEntry: React.FC<{ selected?: boolean; onClick: () => void; children: R
   </button>
 );
 
+interface SwiftUISnippet {
+  name: string;
+  summary: string;
+  code: string;
+}
+
+const SWIFTUI_SNIPPETS: readonly SwiftUISnippet[] = [
+  {
+    name: "VStack",
+    summary: "Vertical layout stack",
+    code: 'VStack(spacing: 12) {\n    Text("Hello")\n}',
+  },
+  {
+    name: "HStack",
+    summary: "Horizontal layout stack",
+    code: 'HStack(spacing: 12) {\n    Text("Left")\n    Spacer()\n    Text("Right")\n}',
+  },
+  {
+    name: "ZStack",
+    summary: "Overlapping layout stack",
+    code: 'ZStack {\n    Color.blue.opacity(0.2)\n    Text("Overlay")\n}',
+  },
+  {
+    name: "Text",
+    summary: "Read-only text label",
+    code: 'Text("Hello, world!")',
+  },
+  {
+    name: "Button",
+    summary: "Control with tap action",
+    code: 'Button("Action") {\n    print("Tapped")\n}',
+  },
+  {
+    name: "Image (SF Symbol)",
+    summary: "System symbol graphic",
+    code: 'Image(systemName: "star.fill")\n    .foregroundStyle(.yellow)',
+  },
+  {
+    name: "TextField",
+    summary: "Single-line text input",
+    code: 'TextField("Placeholder", text: $text)\n    .textFieldStyle(.roundedBorder)',
+  },
+  {
+    name: "Toggle",
+    summary: "On/off switch control",
+    code: 'Toggle("Enabled", isOn: $isOn)',
+  },
+  {
+    name: "List",
+    summary: "Scrollable rows of views",
+    code: 'List {\n    Text("First")\n    Text("Second")\n}',
+  },
+  {
+    name: "NavigationStack",
+    summary: "Stack-based navigation",
+    code: 'NavigationStack {\n    Text("Home")\n        .navigationTitle("Title")\n}',
+  },
+  {
+    name: "ScrollView",
+    summary: "Scrollable content container",
+    code: 'ScrollView {\n    VStack(spacing: 12) {\n        Text("Content")\n    }\n    .padding()\n}',
+  },
+  {
+    name: "LazyVGrid",
+    summary: "Two-column vertical grid",
+    code: 'LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 12) {\n    Text("Item 1")\n    Text("Item 2")\n}',
+  },
+];
+
+const SnippetLibraryButton: React.FC<{
+  enabled: boolean;
+  onInsert: (code: string) => void;
+}> = ({ enabled, onInsert }) => {
+  const [open, setOpen] = React.useState(false);
+  const [query, setQuery] = React.useState("");
+  const containerRef = React.useRef<HTMLDivElement>(null);
+  const inputRef = React.useRef<HTMLInputElement>(null);
+
+  const filtered = React.useMemo(() => {
+    const q = query.trim().toLowerCase();
+    if (!q) return SWIFTUI_SNIPPETS;
+    return SWIFTUI_SNIPPETS.filter(
+      (item) => item.name.toLowerCase().includes(q) || item.summary.toLowerCase().includes(q),
+    );
+  }, [query]);
+
+  React.useEffect(() => {
+    if (!open) {
+      setQuery("");
+      return;
+    }
+    inputRef.current?.focus();
+    const onPointerDown = (event: MouseEvent) => {
+      if (containerRef.current && !containerRef.current.contains(event.target as Node)) {
+        setOpen(false);
+      }
+    };
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") setOpen(false);
+    };
+    window.addEventListener("mousedown", onPointerDown);
+    window.addEventListener("keydown", onKeyDown);
+    return () => {
+      window.removeEventListener("mousedown", onPointerDown);
+      window.removeEventListener("keydown", onKeyDown);
+    };
+  }, [open]);
+
+  const pick = (snippet: SwiftUISnippet) => {
+    onInsert(snippet.code);
+    setOpen(false);
+  };
+
+  return (
+    <div ref={containerRef} className="relative">
+      <button
+        type="button"
+        disabled={!enabled}
+        title={enabled ? "Library: insert SwiftUI snippet" : "Open a file to insert snippets"}
+        aria-label="Open SwiftUI Snippet Library"
+        aria-haspopup="dialog"
+        aria-expanded={open}
+        onClick={() => setOpen((value) => !value)}
+        className={`flex h-7 w-7 items-center justify-center rounded-[5px] transition-colors disabled:opacity-30 focus-visible:outline focus-visible:outline-1 focus-visible:outline-xcode-accent ${
+          open
+            ? "bg-white/15 text-xcode-text"
+            : "text-xcode-textDim hover:bg-white/10 hover:text-xcode-text"
+        }`}
+      >
+        <svg viewBox="0 0 16 16" aria-hidden="true" className="h-3.5 w-3.5">
+          <path d="M8 2.8v10.4M2.8 8h10.4" stroke="currentColor" strokeWidth="1.35" strokeLinecap="round" />
+        </svg>
+      </button>
+
+      {open && (
+        <div
+          role="dialog"
+          aria-label="SwiftUI Snippet Library"
+          className="absolute right-0 top-[34px] z-[75] w-[270px] overflow-hidden rounded-lg border border-white/12 bg-[#2C2C30]/97 shadow-[0_18px_44px_rgba(0,0,0,0.6)] backdrop-blur"
+        >
+          <div className="border-b border-white/10 p-2">
+            <input
+              ref={inputRef}
+              type="text"
+              value={query}
+              onChange={(event) => setQuery(event.target.value)}
+              onKeyDown={(event) => {
+                if (event.key === "Enter" && filtered.length > 0) {
+                  event.preventDefault();
+                  pick(filtered[0]);
+                }
+              }}
+              placeholder="Filter SwiftUI snippets"
+              aria-label="Filter SwiftUI snippets"
+              spellCheck={false}
+              className="h-[24px] w-full rounded-[4px] border border-white/10 bg-black/25 px-2 text-[11.5px] text-xcode-text outline-none placeholder:text-xcode-textDim/60 focus:border-[#0a84ff]"
+            />
+          </div>
+
+          <div className="xcode-scroll max-h-[300px] overflow-y-auto p-1">
+            {filtered.length === 0 ? (
+              <div className="px-2 py-4 text-center text-[11px] text-xcode-textDim">
+                No matching snippets
+              </div>
+            ) : (
+              filtered.map((snippet) => (
+                <button
+                  key={snippet.name}
+                  type="button"
+                  onClick={() => pick(snippet)}
+                  className="group flex w-full flex-col rounded-[4px] px-2 py-1.5 text-left transition-colors hover:bg-[#2E5F9E]"
+                >
+                  <span className="text-[11.5px] font-medium text-xcode-text group-hover:text-white">
+                    {snippet.name}
+                  </span>
+                  <span className="text-[10px] text-xcode-textDim group-hover:text-white/75">
+                    {snippet.summary}
+                  </span>
+                </button>
+              ))
+            )}
+          </div>
+        </div>
+      )}
+    </div>
+  );
+};
+
 /**
  * Unified Xcode-style window toolbar: macOS traffic lights (frameless Tauri
  * drag region), navigator toggle, run/stop, scheme/destination picker,
@@ -145,6 +335,8 @@ const XcodeToolbar: React.FC<XcodeToolbarProps> = ({
   device,
   onSelectDevice,
   onQuickOpen,
+  onInsertSnippet,
+  canInsertSnippet = true,
 }) => {
   const minimize = async () => (await getWindow())?.minimize();
   const toggleMaximize = async () => (await getWindow())?.toggleMaximize();
@@ -275,7 +467,7 @@ const XcodeToolbar: React.FC<XcodeToolbarProps> = ({
       </div>
 
       {/* Centered Xcode Activity Viewer */}
-      <div className="no-drag pointer-events-auto mx-auto hidden h-[26px] min-w-[260px] max-w-[420px] flex-1 items-center justify-between gap-3 rounded-[6px] border border-white/10 bg-black/25 px-3 text-[11px] text-xcode-text shadow-[inset_0_1px_2px_rgba(0,0,0,0.25)] md:flex">
+      <div className="no-drag pointer-events-auto mx-auto hidden h-[26px] min-w-[180px] max-w-[420px] flex-1 items-center justify-between gap-3 rounded-[6px] border border-white/10 bg-black/25 px-3 text-[11px] text-xcode-text shadow-[inset_0_1px_2px_rgba(0,0,0,0.25)] md:flex">
         <div className="flex min-w-0 items-center gap-2">
           <span
             className={`h-1.5 w-1.5 shrink-0 rounded-full ${
@@ -326,6 +518,8 @@ const XcodeToolbar: React.FC<XcodeToolbarProps> = ({
 
       {/* Right utility toggles */}
       <div className="no-drag ml-auto flex items-center gap-1 md:ml-0">
+        <SnippetLibraryButton enabled={canInsertSnippet} onInsert={onInsertSnippet} />
+
         <ToolbarToggle
           label="Open Quickly (Ctrl+Shift+O / Ctrl+P)"
           active={false}

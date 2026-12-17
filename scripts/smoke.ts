@@ -773,5 +773,234 @@ check("onChange(of:) binds its closure parameter(s)", () => {
   assert.deepEqual(logs, ["val=42"]);
 });
 
+check("extension merging works for forward, companion, and cross-file targets", () => {
+  const active = `
+    extension ContentView {
+      var greeting: String { "Hello from forward ext" }
+    }
+    struct ContentView: View {
+      var body: some View {
+        VStack {
+          Text(greeting)
+          Text(fromCompanion)
+          Text(Helper().tag)
+        }
+      }
+    }
+    extension Helper {
+      var tag: String { "ext-tag" }
+    }
+  `;
+  const companion = `
+    struct Helper { }
+    extension ContentView {
+      var fromCompanion: String { "Hello from companion ext" }
+    }
+  `;
+  const { runtime } = interpret(active, [companion]);
+  const texts = runtime.buildScreen().node.children.map((c) => c.text);
+  assert.deepEqual(texts, ["Hello from forward ext", "Hello from companion ext", "ext-tag"]);
+});
+
+check("enums support CaseIterable, rawValue, init(rawValue:), and skip switch cases", () => {
+  const src = `
+    enum Fruit: String, CaseIterable {
+      case apple, banana = "yellow"
+      var label: String {
+        switch self {
+        case .apple: return "A"
+        case .banana: return "B"
+        }
+      }
+    }
+    enum Level: Int, CaseIterable {
+      case low = 1, mid, high = 10
+    }
+    struct Demo: View {
+      var body: some View {
+        VStack {
+          ForEach(Fruit.allCases, id: \\.self) { f in Text(f.rawValue) }
+          ForEach(Level.allCases, id: \\.self) { l in Text("\\(l.rawValue)") }
+          if let hit = Fruit(rawValue: "yellow") { Text(hit.rawValue) } else { Text("none") }
+          if let miss = Fruit(rawValue: "pear") { Text(miss.rawValue) } else { Text("none") }
+        }
+      }
+    }
+  `;
+  const { runtime } = interpret(src);
+  const texts = runtime.buildScreen().node.children.map((c) => c.text);
+  assert.deepEqual(texts, ["apple", "yellow", "1", "2", "10", "yellow", "none"]);
+});
+
+check("shorthand if let works in view builders and statements", () => {
+  const src = `
+    struct Demo: View {
+      @State private var name: String? = nil
+      @State private var out = "empty"
+      var body: some View {
+        VStack {
+          if let name { Text("Hi \\(name)") } else { Text("Guest") }
+          Text(out)
+          Button("Check") {
+            if let name { out = name } else { out = "nil" }
+          }
+          Button("Set") { name = "Gary" }
+        }
+      }
+    }
+  `;
+  const { runtime } = interpret(src);
+  let kids = runtime.buildScreen().node.children;
+  assert.equal(kids[0].text, "Guest");
+  kids[2].action?.();
+  kids = runtime.buildScreen().node.children;
+  assert.equal(kids[1].text, "nil");
+  kids[3].action?.();
+  kids = runtime.buildScreen().node.children;
+  assert.equal(kids[0].text, "Hi Gary");
+  kids[2].action?.();
+  kids = runtime.buildScreen().node.children;
+  assert.equal(kids[1].text, "Gary");
+});
+
+check("guard let supports shorthand and comma-chained clauses", () => {
+  const src = `
+    struct Demo: View {
+      @State private var input: String? = ""
+      @State private var result = "init"
+      func submit() {
+        guard let input, !input.isEmpty else {
+          result = "invalid"
+          return
+        }
+        result = "ok:\\(input)"
+      }
+      var body: some View {
+        VStack {
+          Text(result)
+          Button("Submit") { submit() }
+          Button("Fill") { input = "Swift" }
+        }
+      }
+    }
+  `;
+  const { runtime } = interpret(src);
+  runtime.buildScreen().node.children[1].action?.();
+  assert.equal(runtime.buildScreen().node.children[0].text, "invalid");
+  runtime.buildScreen().node.children[2].action?.();
+  runtime.buildScreen().node.children[1].action?.();
+  assert.equal(runtime.buildScreen().node.children[0].text, "ok:Swift");
+});
+
+check("@Binding forwards through 2 child levels and $vm.prop projects", () => {
+  const src = `
+    class VM: ObservableObject {
+      @Published var title = "Start"
+    }
+    struct Leaf: View {
+      @Binding var count: Int
+      var body: some View { Button("+") { count += 1 } }
+    }
+    struct Mid: View {
+      @Binding var count: Int
+      var body: some View { Leaf(count: $count) }
+    }
+    struct ContentView: View {
+      @State private var count = 0
+      @StateObject private var vm = VM()
+      var body: some View {
+        VStack {
+          Text("\\(count)")
+          Mid(count: $count)
+          TextField("Title", text: $vm.title)
+          Text(vm.title)
+        }
+      }
+    }
+  `;
+  const { runtime } = interpret(src);
+  let bumps = 0;
+  runtime.subscribe(() => { bumps += 1; });
+  const findBtn = (n: ReturnType<typeof runtime.buildScreen>["node"]): typeof n | undefined => {
+    if (n.type === "Button") return n;
+    for (const c of n.children) {
+      const f = findBtn(c);
+      if (f) return f;
+    }
+    return undefined;
+  };
+  const screen = runtime.buildScreen();
+  findBtn(screen.node)?.action?.();
+  assert.equal(runtime.buildScreen().node.children[0].text, "1");
+  assert.equal(bumps, 1);
+  const field = runtime.buildScreen().node.children[2];
+  field.bindings?.[0]?.binding.set("Updated");
+  assert.equal(runtime.buildScreen().node.children[3].text, "Updated");
+});
+
+check("onChange(of:) handles perform:, (old, new), $0/$1, and falsy values", () => {
+  const src = `
+    struct Demo: View {
+      @State private var flag = true
+      var body: some View {
+        Text("x")
+          .onChange(of: flag, perform: { v in print("p:\\(v)") })
+          .onChange(of: flag) { (old, new) in print("pair:\\(old)->\\(new)") }
+          .onChange(of: flag) { print("s2:\\($0)->\\($1)") }
+          .onChange(of: flag) { print("s1:\\($0)") }
+      }
+    }
+  `;
+  const { runtime } = interpret(src);
+  const logs: string[] = [];
+  runtime.setLogHandler((m) => logs.push(m));
+  const mods = runtime.buildScreen().node.modifiers.filter((m) => m.name === "onChange");
+  for (const m of mods) m.onChangeAction?.(true, false);
+  assert.deepEqual(logs, ["p:false", "pair:true->false", "s2:true->false", "s1:false"]);
+});
+
+check("unknown identifier warnings are isolated per runtime and deduplicated", () => {
+  const src = `struct Demo: View { var body: some View { VStack { Text("\\(missingVar)"); Text("\\(missingVar)") } } }`;
+  const r1 = interpret(src);
+  r1.runtime.buildScreen();
+  const r2 = interpret(src);
+  r2.runtime.buildScreen();
+  assert.equal(r1.diagnostics.length, 1);
+  assert.equal(r2.diagnostics.length, 1);
+});
+
+check("collection closures, ForEach indices/enumerated, suffix(0), format width, and user view modifiers", () => {
+  const src = `
+    struct Row: View {
+      let text: String
+      var body: some View { Text(text) }
+    }
+    struct ContentView: View {
+      let items = ["a", "b"]
+      let nums = [1, 2, 3, 4]
+      let ok = true
+      var body: some View {
+        VStack {
+          ForEach(items.indices, id: \\.self) { i in Text("idx:\\(i)") }
+          ForEach(Array(items.enumerated()), id: \\.offset) { i, v in Text("\\(i):\\(v)") }
+          Text("\\(nums.map { $0 * 2 }.filter { $0 > 4 }.reduce(0) { $0 + $1 })")
+          Text("hello".suffix(0))
+          Text("hello".dropLast(0))
+          Text(String(format: "%02d:%02d", 5, 9))
+          if ok && items.contains("a") { Row(text: "padded").padding(12) }
+        }
+      }
+    }
+  `;
+  const { runtime } = interpret(src);
+  const kids = runtime.buildScreen().node.children;
+  assert.deepEqual(
+    kids.slice(0, 7).map((c) => c.text),
+    ["idx:0", "idx:1", "0:a", "1:b", "14", "", "hello"],
+  );
+  assert.equal(kids[7].text, "05:09");
+  assert.equal(kids[8].modifiers.some((m) => m.name === "padding"), true);
+});
+
 console.log(`\n${passed} passed, ${failed} failed`);
 if (failed > 0) process.exitCode = 1;

@@ -411,35 +411,38 @@ const ViewNode: React.FC<{ node: RNode; env: ViewEnv }> = ({ node, env: parentEn
   const env = React.useMemo(() => resolveEnv(node, parentEnv), [node, parentEnv]);
 
   // SwiftUI lifecycle hooks.
-  const appear = React.useMemo(
-    () =>
-      node.modifiers
-        .filter((m) => (m.name === "onAppear" || m.name === "task") && m.action)
-        .map((m) => m.action!),
-    [node],
-  );
-  const disappear = React.useMemo(
-    () => node.modifiers.filter((m) => m.name === "onDisappear" && m.action).map((m) => m.action!),
-    [node],
-  );
+  const appearRef = React.useRef<(() => void)[]>([]);
+  const disappearRef = React.useRef<(() => void)[]>([]);
+  appearRef.current = node.modifiers
+    .filter((m) => (m.name === "onAppear" || m.name === "task") && m.action)
+    .map((m) => m.action!);
+  disappearRef.current = node.modifiers
+    .filter((m) => m.name === "onDisappear" && m.action)
+    .map((m) => m.action!);
   const prevOnChangeRef = React.useRef<Map<string, Value>>(new Map());
+  const prevNodeIdRef = React.useRef(node.id);
 
   React.useEffect(() => {
-    for (const action of appear) action();
+    for (const action of appearRef.current) action();
     return () => {
-      for (const action of disappear) action();
+      for (const action of disappearRef.current) action();
     };
     // Mount-only per view identity, matching SwiftUI's onAppear semantics.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [node.id]);
 
   React.useEffect(() => {
     const prevMap = prevOnChangeRef.current;
+    if (prevNodeIdRef.current !== node.id) {
+      prevMap.clear();
+      prevNodeIdRef.current = node.id;
+    }
+    const activeKeys = new Set<string>();
     node.modifiers.forEach((mod, index) => {
       if (mod.name !== "onChange" || !mod.onChangeAction) return;
       const ofArg = mod.args.find((a) => a.label === "of") ?? mod.args[0];
       const nextVal = ofArg?.value;
       const key = String(index);
+      activeKeys.add(key);
       if (prevMap.has(key)) {
         const prevVal = prevMap.get(key);
         if (!swiftEquals(prevVal, nextVal)) {
@@ -450,7 +453,10 @@ const ViewNode: React.FC<{ node: RNode; env: ViewEnv }> = ({ node, env: parentEn
         prevMap.set(key, nextVal);
       }
     });
-  });
+    for (const key of Array.from(prevMap.keys())) {
+      if (!activeKeys.has(key)) prevMap.delete(key);
+    }
+  }, [node.id, node.modifiers]);
 
   const base = renderBase(node, env);
   return <>{wrapModifiers(node, base, env)}</>;
@@ -530,7 +536,7 @@ function renderBase(node: RNode, env: ViewEnv): React.ReactNode {
     case "Color":
       return <ColorBlock node={node} env={env} />;
     case "Material":
-      return <MaterialBlock node={node} />;
+      return <MaterialBlock node={node} env={env} />;
     case "LinearGradient":
       return <GradientBlock node={node} kind="linear" />;
     case "RadialGradient":
@@ -553,11 +559,20 @@ function renderBase(node: RNode, env: ViewEnv): React.ReactNode {
       return <DisclosureBlock node={node} env={env} />;
     case "LabeledContent":
       return <LabeledContentBlock node={node} env={env} />;
+    case "GroupBox":
+      return <GroupBoxBlock node={node} env={env} />;
     case "ContentUnavailableView":
       return <ContentUnavailableBlock node={node} env={env} />;
     case "AsyncImage":
       return (
-        <div className="flex items-center justify-center rounded-[10px] bg-[#E5E5EA]" style={{ minWidth: 60, minHeight: 60 }}>
+        <div
+          className="flex items-center justify-center rounded-[10px]"
+          style={{
+            minWidth: 60,
+            minHeight: 60,
+            background: env.colorScheme === "dark" ? "#2C2C2E" : "#E5E5EA",
+          }}
+        >
           <SymbolView name="photo" size={22} color="#8E8E93" />
         </div>
       );
@@ -576,8 +591,14 @@ function renderBase(node: RNode, env: ViewEnv): React.ReactNode {
       return <>{renderChildren(node, env)}</>;
     case "Unsupported":
       return (
-        <div className="rounded-lg border border-dashed border-[#C7C7CC] bg-[#F7F7F9] px-3 py-2 text-center">
-          <div style={{ fontSize: 11, color: "#8E8E93", lineHeight: 1.3 }}>
+        <div
+          className="rounded-lg border border-dashed px-3 py-2 text-center"
+          style={{
+            borderColor: env.colorScheme === "dark" ? "#48484A" : "#C7C7CC",
+            background: env.colorScheme === "dark" ? "#1C1C1E" : "#F7F7F9",
+          }}
+        >
+          <div style={{ fontSize: 11, color: env.colorScheme === "dark" ? "#98989D" : "#8E8E93", lineHeight: 1.3 }}>
             {node.text} — not supported yet
           </div>
         </div>
@@ -743,7 +764,7 @@ function applyStructuralModifier(
     }
 
     case "border": {
-      const color = cssColor(firstPositional(mod)) ?? "#000";
+      const color = cssColor(firstPositional(mod)) ?? (env.colorScheme === "dark" ? "#FFFFFF" : "#000000");
       const width = mod.args.find((a) => a.label === "width")?.value;
       const w = typeof width === "number" ? width : 1;
       return attachStyle(content, { border: `${w}px solid ${color}` });
@@ -827,7 +848,15 @@ function applyStructuralModifier(
     case "onTapGesture": {
       const action = mod.action;
       if (!action) return content;
-      return attachInteraction(content, { onClick: () => action() }, { cursor: "pointer" });
+      return attachInteraction(
+        content,
+        {
+          onClick: () => {
+            if (!env.disabled) action();
+          },
+        },
+        { cursor: env.disabled ? "default" : "pointer" },
+      );
     }
 
     case "onLongPressGesture": {
@@ -838,7 +867,7 @@ function applyStructuralModifier(
         {
           onContextMenu: (event) => {
             event.preventDefault();
-            action();
+            if (!env.disabled) action();
           },
         },
         {},
@@ -1152,10 +1181,11 @@ const ImageBlock: React.FC<{ node: RNode; env: ViewEnv }> = ({ node, env }) => {
   const systemName = node.args.find((a) => a.label === "systemName")?.value;
   const named = node.args.find((a) => a.label === "name")?.value;
 
+  const dark = env.colorScheme === "dark";
   if (typeof systemName === "string") {
     const explicit = node.modifiers.some((m) => m.name === "font");
     const size = Math.round((explicit ? env.font.size : env.font.size * 1.2) * env.symbolScale);
-    const color = env.color ?? "#000000";
+    const color = env.color ?? (dark ? "#FFFFFF" : "#000000");
     return <SymbolView name={systemName} size={size} color={color} />;
   }
 
@@ -1172,7 +1202,9 @@ const ImageBlock: React.FC<{ node: RNode; env: ViewEnv }> = ({ node, env }) => {
         minHeight: 40,
         width: "100%",
         height: "100%",
-        background: "linear-gradient(135deg, #E8E8ED 0%, #D8D8DE 100%)",
+        background: dark
+          ? "linear-gradient(135deg, #2C2C2E 0%, #1C1C1E 100%)"
+          : "linear-gradient(135deg, #E8E8ED 0%, #D8D8DE 100%)",
         borderRadius: 6,
         color: "#8E8E93",
       }}
@@ -1408,10 +1440,13 @@ const ButtonBlock: React.FC<{ node: RNode; env: ViewEnv }> = ({ node, env }) => 
 
 const NavigationLinkBlock: React.FC<{ node: RNode; env: ViewEnv }> = ({ node, env }) => {
   const handle = () => {
+    if (env.disabled) return;
     if (node.action) node.action();
   };
 
-  const defaultLabelColor = env.colorScheme === "dark" ? "#FFFFFF" : "#000000";
+  const dark = env.colorScheme === "dark";
+  const defaultLabelColor = dark ? "#FFFFFF" : "#000000";
+  const chevronColor = dark ? "rgba(235,235,245,0.3)" : "#C7C7CC";
   const label = node.children.length > 0 ? (
     <span className="flex min-w-0 flex-1 items-center gap-2">{renderChildren(node, { ...env, color: env.color ?? defaultLabelColor })}</span>
   ) : (
@@ -1424,13 +1459,14 @@ const NavigationLinkBlock: React.FC<{ node: RNode; env: ViewEnv }> = ({ node, en
     return (
       <button
         type="button"
+        disabled={env.disabled}
         onClick={handle}
-        className="flex w-full min-w-0 flex-1 cursor-pointer items-center gap-2 text-left active:opacity-60"
+        className={`flex w-full min-w-0 flex-1 items-center gap-2 text-left ${env.disabled ? "cursor-not-allowed" : "cursor-pointer active:opacity-60"}`}
         style={{ background: "transparent", border: "none", padding: 0, font: "inherit" }}
       >
         {label}
-        <span className="ml-auto shrink-0 text-[#C7C7CC]">
-          <SymbolView name="chevron.right" size={13} color="#C7C7CC" />
+        <span className="ml-auto shrink-0" style={{ color: chevronColor }}>
+          <SymbolView name="chevron.right" size={13} color={chevronColor} />
         </span>
       </button>
     );
@@ -1439,8 +1475,9 @@ const NavigationLinkBlock: React.FC<{ node: RNode; env: ViewEnv }> = ({ node, en
   return (
     <button
       type="button"
+      disabled={env.disabled}
       onClick={handle}
-      className="cursor-pointer active:opacity-50"
+      className={env.disabled ? "cursor-not-allowed" : "cursor-pointer active:opacity-50"}
       style={{ background: "transparent", border: "none", padding: 0, font: "inherit", color: env.tint }}
     >
       {label}
@@ -1502,6 +1539,7 @@ const StackBlock: React.FC<{ node: RNode; env: ViewEnv; direction: "column" | "r
         justifyContent: direction === "column" ? "flex-start" : "center",
         width: greedyRow ? "100%" : undefined,
         height: greedyColumn ? "100%" : undefined,
+        flexGrow: greedyColumn && env.axis !== "horizontal" ? 1 : undefined,
         position: "relative",
         minWidth: 0,
         minHeight: 0,
@@ -1531,6 +1569,7 @@ const ZStackBlock: React.FC<{ node: RNode; env: ViewEnv }> = ({ node, env }) => 
         gridTemplateColumns: "minmax(0, 1fr)",
         width: fillWidth ? "100%" : undefined,
         height: fillHeight ? "100%" : undefined,
+        flexGrow: fillHeight && env.axis !== "horizontal" ? 1 : undefined,
         maxWidth: "100%",
         minWidth: 0,
         minHeight: 0,
@@ -1613,10 +1652,11 @@ const SpacerBlock: React.FC<{ env: ViewEnv }> = ({ env }) => {
 };
 
 const DividerBlock: React.FC<{ env: ViewEnv }> = ({ env }) => {
+  const background = env.colorScheme === "dark" ? "rgba(84,84,88,0.65)" : "rgba(60,60,67,0.29)";
   if (env.axis === "horizontal") {
-    return <div style={{ width: 1, alignSelf: "stretch", background: "rgba(60,60,67,0.29)" }} />;
+    return <div style={{ width: 1, alignSelf: "stretch", background }} />;
   }
-  return <div style={{ height: 1, width: "100%", background: "rgba(60,60,67,0.29)" }} />;
+  return <div style={{ height: 1, width: "100%", background }} />;
 };
 
 const GradientBlock: React.FC<{ node: RNode; kind: "linear" | "radial" | "angular" }> = ({ node, kind }) => {
@@ -1661,15 +1701,16 @@ const GradientBlock: React.FC<{ node: RNode; kind: "linear" | "radial" | "angula
   );
 };
 
-const ColorBlock: React.FC<{ node: RNode; env: ViewEnv }> = ({ node }) => {
-  const css = cssColor(node.args[0]?.value) ?? "#FFFFFF";
+const ColorBlock: React.FC<{ node: RNode; env: ViewEnv }> = ({ node, env }) => {
+  const css = cssColor(node.args[0]?.value) ?? (env.colorScheme === "dark" ? "#000000" : "#FFFFFF");
   return <div style={{ background: css, flexGrow: 1, alignSelf: "stretch", minWidth: 10, minHeight: 10, width: "100%" }} />;
 };
 
 /** `Material.regular` / `.thinMaterial` used directly as a view. */
-const MaterialBlock: React.FC<{ node: RNode }> = ({ node }) => {
+const MaterialBlock: React.FC<{ node: RNode; env: ViewEnv }> = ({ node, env }) => {
+  const dark = env.colorScheme === "dark";
   const material = cssMaterial(node.args[0]?.value) ?? {
-    background: "rgba(255,255,255,0.72)",
+    background: dark ? "rgba(38,38,40,0.72)" : "rgba(255,255,255,0.72)",
     filter: "blur(24px) saturate(1.8)",
   };
   return (
@@ -1705,7 +1746,7 @@ const ShapeBlock: React.FC<{ node: RNode; env: ViewEnv; type: string }> = ({ nod
     }
   }
 
-  const background = fill ?? env.color ?? "#000000";
+  const background = fill ?? env.color ?? (env.colorScheme === "dark" ? "#FFFFFF" : "#000000");
 
   // Custom `Path { … }` builds an SVG path string in the view builder.
   if (type === "Path") {
@@ -1835,7 +1876,10 @@ const ListBlock: React.FC<{ node: RNode; env: ViewEnv }> = ({ node, env }) => {
   const style = env.listStyle ?? "insetGrouped";
   const inset = style === "insetGrouped" || style === "inset" || style === "sidebar";
   const grouped = style === "grouped" || style === "insetGrouped";
-  const background = grouped ? "#F2F2F7" : "#FFFFFF";
+  const dark = env.colorScheme === "dark";
+  const background = dark ? "#000000" : grouped ? "#F2F2F7" : "#FFFFFF";
+  const rowSurface = dark ? (grouped || inset ? "#1C1C1E" : "#000000") : "#FFFFFF";
+  const secondaryLabel = dark ? "rgba(235,235,245,0.6)" : "rgba(60,60,67,0.6)";
 
   // Split children into sections and loose rows.
   const groups: { section: RNode | null; rows: RNode[] }[] = [];
@@ -1867,7 +1911,7 @@ const ListBlock: React.FC<{ node: RNode; env: ViewEnv }> = ({ node, env }) => {
               marginRight: inset ? 16 : 0,
               borderRadius: inset ? 10 : 0,
               overflow: "hidden",
-              background: "#FFFFFF",
+              background: rowSurface,
             }}
           >
             {group.rows.map((row, rowIndex) => (
@@ -1881,7 +1925,7 @@ const ListBlock: React.FC<{ node: RNode; env: ViewEnv }> = ({ node, env }) => {
             ))}
           </div>
           {group.section && (group.section.argNodes?.footer || null) && (
-            <div style={{ padding: "6px 32px 0", fontSize: 13, color: "rgba(60,60,67,0.6)" }}>
+            <div style={{ padding: "6px 32px 0", fontSize: 13, color: secondaryLabel }}>
               {group.section.argNodes?.footer?.map((child, index) => (
                 <ViewNode key={index} node={child} env={env} />
               ))}
@@ -1900,6 +1944,7 @@ const SectionHeader: React.FC<{ node: RNode; env: ViewEnv; inset: boolean }> = (
     : node.args.find((a) => a.label === "header")?.value;
   const text = typeof headerText === "string" ? headerText : undefined;
   if (!headerNodes && !text) return null;
+  const secondaryLabel = env.colorScheme === "dark" ? "rgba(235,235,245,0.6)" : "rgba(60,60,67,0.6)";
   return (
     <div
       style={{
@@ -1907,7 +1952,7 @@ const SectionHeader: React.FC<{ node: RNode; env: ViewEnv; inset: boolean }> = (
         fontSize: 13,
         fontWeight: 400,
         letterSpacing: 0.06,
-        color: "rgba(60,60,67,0.6)",
+        color: secondaryLabel,
       }}
     >
       {headerNodes
@@ -1951,17 +1996,27 @@ const ListRow: React.FC<{ node: RNode; env: ViewEnv; last: boolean; inset: boole
         )}
       </div>
       {!last && (
-        <div style={{ position: "absolute", left: 16, right: 0, bottom: 0, height: 1, background: "rgba(60,60,67,0.29)" }} />
+        <div
+          style={{
+            position: "absolute",
+            left: 16,
+            right: 0,
+            bottom: 0,
+            height: 1,
+            background: env.colorScheme === "dark" ? "rgba(84,84,88,0.65)" : "rgba(60,60,67,0.29)",
+          }}
+        />
       )}
     </div>
   );
 };
 
 const SectionBlock: React.FC<{ node: RNode; env: ViewEnv; inList?: boolean }> = ({ node, env, inList }) => {
+  const dark = env.colorScheme === "dark";
   return (
     <div>
       <SectionHeader node={node} env={env} inset={!!inList} />
-      <div style={{ background: inList ? "#FFFFFF" : undefined }}>
+      <div style={{ background: inList ? (dark ? "#1C1C1E" : "#FFFFFF") : undefined }}>
         {node.children.map((child, index) => (
           <ViewNode key={child.key ?? child.id ?? index} node={child} env={env} />
         ))}
@@ -1977,19 +2032,25 @@ const ToggleBlock: React.FC<{ node: RNode; env: ViewEnv }> = ({ node, env }) => 
   const isOn = !!truthy(binding?.get());
   const label = node.children.length > 0 ? renderChildren(node, env) : <span>{node.text ?? ""}</span>;
   const style = env.toggleStyle ?? "automatic";
+  const dark = env.colorScheme === "dark";
+  const toggle = () => {
+    if (env.disabled) return;
+    binding?.set(!isOn);
+  };
 
   if (style === "button") {
     return (
       <button
         type="button"
-        onClick={() => binding?.set(!isOn)}
-        className="cursor-pointer"
+        disabled={env.disabled}
+        onClick={toggle}
+        className={env.disabled ? "cursor-not-allowed" : "cursor-pointer"}
         style={{
           padding: "6px 12px",
           borderRadius: 999,
           border: "none",
-          background: isOn ? env.tint : "#E9E9EB",
-          color: isOn ? "#fff" : "#000",
+          background: isOn ? env.tint : dark ? "#3A3A3C" : "#E9E9EB",
+          color: isOn ? "#fff" : dark ? "#FFFFFF" : "#000000",
           fontSize: env.font.size,
         }}
       >
@@ -2000,19 +2061,20 @@ const ToggleBlock: React.FC<{ node: RNode; env: ViewEnv }> = ({ node, env }) => 
 
   return (
     <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12, width: "100%" }}>
-      <span style={{ flexGrow: 1, minWidth: 0, fontFamily: cssFontFamily(env.font), fontSize: env.font.size, color: env.color ?? "#000" }}>
+      <span style={{ flexGrow: 1, minWidth: 0, fontFamily: cssFontFamily(env.font), fontSize: env.font.size, color: env.color ?? (dark ? "#FFFFFF" : "#000000") }}>
         {label}
       </span>
       <button
         type="button"
+        disabled={env.disabled}
         aria-pressed={isOn}
-        onClick={() => binding?.set(!isOn)}
-        className="cursor-pointer"
+        onClick={toggle}
+        className={env.disabled ? "cursor-not-allowed" : "cursor-pointer"}
         style={{
           width: 51,
           height: 31,
           borderRadius: 999,
-          background: isOn ? "#34C759" : "#E9E9EB",
+          background: isOn ? "#34C759" : dark ? "rgba(120,120,128,0.32)" : "#E9E9EB",
           padding: 2,
           display: "flex",
           justifyContent: isOn ? "flex-end" : "flex-start",
@@ -2069,20 +2131,28 @@ const PickerBlock: React.FC<{ node: RNode; env: ViewEnv }> = ({ node, env }) => 
     options.findIndex((option) => valuesEqual(option.tag, selected)),
   );
 
-  const style = env.pickerStyle ?? (env.toggleStyle ? "automatic" : "automatic");
+  const style = env.pickerStyle ?? "automatic";
   const labelText = node.text ?? (typeof node.args[0]?.value === "string" ? node.args[0].value : "");
+  const dark = env.colorScheme === "dark";
+  const primaryLabel = env.color ?? (dark ? "#FFFFFF" : "#000000");
+  const secondaryLabel = dark ? "rgba(235,235,245,0.6)" : "rgba(60,60,67,0.6)";
+  const selectTag = (tag: Value) => {
+    if (env.disabled) return;
+    binding?.set(tag);
+  };
 
   if (style === "segmented") {
     return (
-      <div style={{ display: "flex", background: "rgba(120,120,128,0.12)", borderRadius: 9, padding: 2, width: "100%" }}>
+      <div style={{ display: "flex", background: dark ? "rgba(118,118,128,0.24)" : "rgba(120,120,128,0.12)", borderRadius: 9, padding: 2, width: "100%" }}>
         {options.map((option, index) => {
           const active = index === selectedIndex;
           return (
             <button
               key={index}
               type="button"
-              onClick={() => binding?.set(option.tag)}
-              className="cursor-pointer"
+              disabled={env.disabled}
+              onClick={() => selectTag(option.tag)}
+              className={env.disabled ? "cursor-not-allowed" : "cursor-pointer"}
               style={{
                 flex: 1,
                 padding: "6px 8px",
@@ -2090,9 +2160,9 @@ const PickerBlock: React.FC<{ node: RNode; env: ViewEnv }> = ({ node, env }) => 
                 fontWeight: active ? 600 : 500,
                 borderRadius: 7,
                 border: "none",
-                background: active ? "#FFFFFF" : "transparent",
+                background: active ? (dark ? "#636366" : "#FFFFFF") : "transparent",
                 boxShadow: active ? "0 3px 8px rgba(0,0,0,0.12)" : undefined,
-                color: "#000",
+                color: dark ? "#FFFFFF" : "#000000",
               }}
             >
               {option.label}
@@ -2104,19 +2174,22 @@ const PickerBlock: React.FC<{ node: RNode; env: ViewEnv }> = ({ node, env }) => 
   }
 
   if (style === "wheel") {
+    const border = dark ? "1px solid rgba(84,84,88,0.65)" : "1px solid rgba(60,60,67,0.15)";
     return (
-      <div style={{ maxHeight: 220, overflowY: "auto", borderTop: "1px solid rgba(60,60,67,0.15)", borderBottom: "1px solid rgba(60,60,67,0.15)" }}>
+      <div style={{ maxHeight: 220, overflowY: "auto", borderTop: border, borderBottom: border }}>
         {options.map((option, index) => (
           <button
             key={index}
             type="button"
-            onClick={() => binding?.set(option.tag)}
-            className="flex w-full cursor-pointer items-center justify-center"
+            disabled={env.disabled}
+            onClick={() => selectTag(option.tag)}
+            className={`flex w-full items-center justify-center ${env.disabled ? "cursor-not-allowed" : "cursor-pointer"}`}
             style={{
               padding: "9px 0",
-              background: index === selectedIndex ? "rgba(120,120,128,0.12)" : "transparent",
+              background: index === selectedIndex ? (dark ? "rgba(118,118,128,0.24)" : "rgba(120,120,128,0.12)") : "transparent",
               border: "none",
               fontSize: 16,
+              color: dark ? "#FFFFFF" : "#000000",
             }}
           >
             {option.label}
@@ -2129,23 +2202,26 @@ const PickerBlock: React.FC<{ node: RNode; env: ViewEnv }> = ({ node, env }) => 
   // Menu style (iOS default inside forms/lists).
   return (
     <MenuSurface
+      dark={dark}
+      disabled={env.disabled}
+      tint={env.tint}
       label={
         <div style={{ display: "flex", alignItems: "center", width: "100%", gap: 8 }}>
           {labelText && (
-            <span style={{ fontFamily: cssFontFamily(env.font), fontSize: env.font.size, color: env.color ?? "#000" }}>
+            <span style={{ fontFamily: cssFontFamily(env.font), fontSize: env.font.size, color: primaryLabel }}>
               {labelText}
             </span>
           )}
-          <span style={{ marginLeft: "auto", display: "flex", alignItems: "center", gap: 6, color: "rgba(60,60,67,0.6)", fontSize: env.font.size }}>
+          <span style={{ marginLeft: "auto", display: "flex", alignItems: "center", gap: 6, color: secondaryLabel, fontSize: env.font.size }}>
             {options[selectedIndex]?.label ?? "—"}
-            <SymbolView name="chevron.up.chevron.down" size={12} color="rgba(60,60,67,0.6)" />
+            <SymbolView name="chevron.up.chevron.down" size={12} color={secondaryLabel} />
           </span>
         </div>
       }
       options={options.map((option, index) => ({
         label: option.label,
         selected: index === selectedIndex,
-        onSelect: () => binding?.set(option.tag),
+        onSelect: () => selectTag(option.tag),
       }))}
     />
   );
@@ -2156,11 +2232,16 @@ const MenuBlock: React.FC<{ node: RNode; env: ViewEnv }> = ({ node, env }) => {
   const items = node.children.map((child) => ({
     label: child.text ?? child.type,
     selected: false,
-    onSelect: () => child.action?.(),
+    onSelect: () => {
+      if (!env.disabled) child.action?.();
+    },
   }));
 
   return (
     <MenuSurface
+      dark={env.colorScheme === "dark"}
+      disabled={env.disabled}
+      tint={env.tint}
       label={
         <span style={{ display: "inline-flex", alignItems: "center", gap: 4, color: env.tint, fontSize: env.font.size }}>
           {label}
@@ -2175,9 +2256,16 @@ const MenuBlock: React.FC<{ node: RNode; env: ViewEnv }> = ({ node, env }) => {
 const MenuSurface: React.FC<{
   label: React.ReactNode;
   options: { label: string; selected: boolean; onSelect: () => void }[];
-}> = ({ label, options }) => {
+  dark?: boolean;
+  disabled?: boolean;
+  tint?: string;
+}> = ({ label, options, dark = false, disabled = false, tint = "#007AFF" }) => {
   const [open, setOpen] = React.useState(false);
   const ref = React.useRef<HTMLDivElement>(null);
+
+  React.useEffect(() => {
+    if (disabled && open) setOpen(false);
+  }, [disabled, open]);
 
   React.useEffect(() => {
     if (!open) return;
@@ -2192,22 +2280,25 @@ const MenuSurface: React.FC<{
     <div ref={ref} style={{ position: "relative", width: "100%" }}>
       <button
         type="button"
-        onClick={() => setOpen((value) => !value)}
-        className="w-full cursor-pointer text-left"
+        disabled={disabled}
+        onClick={() => {
+          if (!disabled) setOpen((value) => !value);
+        }}
+        className={`w-full text-left ${disabled ? "cursor-not-allowed" : "cursor-pointer"}`}
         style={{ background: "transparent", border: "none", padding: 0, font: "inherit" }}
       >
         {label}
       </button>
-      {open && (
+      {open && !disabled && (
         <div
           style={{
             position: "absolute",
             right: 0,
             top: "calc(100% + 6px)",
             minWidth: 200,
-            background: "rgba(255,255,255,0.98)",
+            background: dark ? "rgba(44,44,46,0.96)" : "rgba(255,255,255,0.98)",
             borderRadius: 13,
-            boxShadow: "0 10px 40px rgba(0,0,0,0.18)",
+            boxShadow: dark ? "0 10px 40px rgba(0,0,0,0.45)" : "0 10px 40px rgba(0,0,0,0.18)",
             backdropFilter: "blur(20px)",
             overflow: "hidden",
             zIndex: 50,
@@ -2221,17 +2312,18 @@ const MenuSurface: React.FC<{
                 option.onSelect();
                 setOpen(false);
               }}
-              className="flex w-full cursor-pointer items-center justify-between"
+              className={`flex w-full cursor-pointer items-center justify-between ${dark ? "active:bg-white/10" : "active:bg-black/5"}`}
               style={{
                 padding: "11px 16px",
                 fontSize: 17,
+                color: dark ? "#FFFFFF" : "#000000",
                 background: "transparent",
                 border: "none",
-                borderTop: index > 0 ? "1px solid rgba(60,60,67,0.15)" : undefined,
+                borderTop: index > 0 ? `1px solid ${dark ? "rgba(84,84,88,0.65)" : "rgba(60,60,67,0.15)"}` : undefined,
               }}
             >
               <span>{option.label}</span>
-              {option.selected && <SymbolView name="checkmark" size={15} color="#007AFF" />}
+              {option.selected && <SymbolView name="checkmark" size={15} color={tint} />}
             </button>
           ))}
         </div>
@@ -2266,9 +2358,10 @@ const SliderBlock: React.FC<{ node: RNode; env: ViewEnv }> = ({ node, env }) => 
   const ref = React.useRef<HTMLDivElement>(null);
   const dragging = React.useRef(false);
 
+  const dark = env.colorScheme === "dark";
   const update = (clientX: number) => {
     const element = ref.current;
-    if (!element || !binding) return;
+    if (env.disabled || !element || !binding) return;
     const rect = element.getBoundingClientRect();
     const local = Math.max(0, Math.min(1, (clientX - rect.left) / rect.width));
     let next = min + local * (max - min);
@@ -2281,20 +2374,33 @@ const SliderBlock: React.FC<{ node: RNode; env: ViewEnv }> = ({ node, env }) => 
   return (
     <div
       ref={ref}
-      style={{ position: "relative", height: 28, width: "100%", display: "flex", alignItems: "center", cursor: "pointer", touchAction: "none" }}
+      aria-disabled={env.disabled}
+      style={{
+        position: "relative",
+        height: 28,
+        width: "100%",
+        display: "flex",
+        alignItems: "center",
+        cursor: env.disabled ? "not-allowed" : "pointer",
+        touchAction: "none",
+      }}
       onPointerDown={(event) => {
+        if (env.disabled) return;
         dragging.current = true;
         (event.target as HTMLElement).setPointerCapture?.(event.pointerId);
         update(event.clientX);
       }}
       onPointerMove={(event) => {
-        if (dragging.current) update(event.clientX);
+        if (dragging.current && !env.disabled) update(event.clientX);
       }}
       onPointerUp={() => {
         dragging.current = false;
       }}
+      onPointerCancel={() => {
+        dragging.current = false;
+      }}
     >
-      <div style={{ height: 4, width: "100%", borderRadius: 2, background: "rgba(120,120,128,0.2)", position: "relative" }}>
+      <div style={{ height: 4, width: "100%", borderRadius: 2, background: dark ? "rgba(120,120,128,0.36)" : "rgba(120,120,128,0.2)", position: "relative" }}>
         <div style={{ position: "absolute", left: 0, top: 0, bottom: 0, width: `${ratio * 100}%`, borderRadius: 2, background: env.tint }} />
       </div>
       <div
@@ -2319,8 +2425,11 @@ const StepperBlock: React.FC<{ node: RNode; env: ViewEnv }> = ({ node, env }) =>
   const stepSize = typeof step === "number" ? step : 1;
   const label = node.text ?? (typeof node.args[0]?.value === "string" ? node.args[0].value : "");
 
+  const dark = env.colorScheme === "dark";
+  const symbolColor = dark ? "#FFFFFF" : "#000000";
+
   const adjust = (delta: number) => {
-    if (!binding) return;
+    if (env.disabled || !binding) return;
     const current = typeof binding.get() === "number" ? (binding.get() as number) : 0;
     let next = current + delta * stepSize;
     if (range && range.t === "range") {
@@ -2331,24 +2440,26 @@ const StepperBlock: React.FC<{ node: RNode; env: ViewEnv }> = ({ node, env }) =>
 
   return (
     <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12, width: "100%" }}>
-      <span style={{ fontFamily: cssFontFamily(env.font), fontSize: env.font.size, color: env.color ?? "#000" }}>{label}</span>
-      <div style={{ display: "flex", alignItems: "center", background: "rgba(120,120,128,0.12)", borderRadius: 8, overflow: "hidden" }}>
+      <span style={{ fontFamily: cssFontFamily(env.font), fontSize: env.font.size, color: env.color ?? symbolColor }}>{label}</span>
+      <div style={{ display: "flex", alignItems: "center", background: dark ? "rgba(118,118,128,0.24)" : "rgba(120,120,128,0.12)", borderRadius: 8, overflow: "hidden" }}>
         <button
           type="button"
+          disabled={env.disabled}
           onClick={() => adjust(-1)}
-          className="cursor-pointer active:opacity-60"
+          className={env.disabled ? "cursor-not-allowed" : "cursor-pointer active:opacity-60"}
           style={{ width: 44, height: 32, border: "none", background: "transparent", display: "flex", alignItems: "center", justifyContent: "center" }}
         >
-          <SymbolView name="minus" size={16} color="#000" />
+          <SymbolView name="minus" size={16} color={symbolColor} />
         </button>
-        <div style={{ width: 1, height: 32, background: "rgba(60,60,67,0.2)" }} />
+        <div style={{ width: 1, height: 32, background: dark ? "rgba(84,84,88,0.65)" : "rgba(60,60,67,0.2)" }} />
         <button
           type="button"
+          disabled={env.disabled}
           onClick={() => adjust(1)}
-          className="cursor-pointer active:opacity-60"
+          className={env.disabled ? "cursor-not-allowed" : "cursor-pointer active:opacity-60"}
           style={{ width: 44, height: 32, border: "none", background: "transparent", display: "flex", alignItems: "center", justifyContent: "center" }}
         >
-          <SymbolView name="plus" size={16} color="#000" />
+          <SymbolView name="plus" size={16} color={symbolColor} />
         </button>
       </div>
     </div>
@@ -2362,6 +2473,10 @@ const TextFieldBlock: React.FC<{ node: RNode; env: ViewEnv; secure: boolean }> =
   const axis = node.args.find((a) => a.label === "axis")?.value;
   const multiline = isImplicitName(axis) === "vertical";
   const rounded = env.textFieldStyle === "roundedBorder";
+
+  const dark = env.colorScheme === "dark";
+  const borderColor = dark ? "rgba(84,84,88,0.65)" : "rgba(60,60,67,0.29)";
+  const submitActions = node.modifiers.filter((m) => m.name === "onSubmit" && m.action).map((m) => m.action!);
 
   // SwiftUI's TextField is flexible-width: it fills a column and takes the
   // remaining space beside siblings in a row. `width:100%` inside a row would
@@ -2379,13 +2494,14 @@ const TextFieldBlock: React.FC<{ node: RNode; env: ViewEnv; secure: boolean }> =
     minWidth: 0,
     fontFamily: cssFontFamily(env.font),
     fontSize: env.font.size,
-    color: env.color ?? "#000",
-    background: rounded ? "#FFFFFF" : "transparent",
-    border: rounded ? "1px solid rgba(60,60,67,0.29)" : "none",
+    color: env.color ?? (dark ? "#FFFFFF" : "#000000"),
+    background: rounded ? (dark ? "#1C1C1E" : "#FFFFFF") : "transparent",
+    border: rounded ? `1px solid ${borderColor}` : "none",
     borderRadius: rounded ? 8 : 0,
     padding: rounded ? "7px 10px" : 0,
     outline: "none",
     textAlign: cssTextAlign(env.multiline),
+    colorScheme: env.colorScheme,
   };
 
   if (multiline) {
@@ -2394,9 +2510,12 @@ const TextFieldBlock: React.FC<{ node: RNode; env: ViewEnv; secure: boolean }> =
         className={className}
         value={value}
         placeholder={placeholder}
-        onChange={(event) => binding?.set(event.target.value)}
+        disabled={env.disabled}
+        onChange={(event) => {
+          if (!env.disabled) binding?.set(event.target.value);
+        }}
         rows={3}
-        style={{ ...common, resize: "none", border: "1px solid rgba(60,60,67,0.29)", borderRadius: 8, padding: "8px 10px" }}
+        style={{ ...common, resize: "none", border: `1px solid ${borderColor}`, borderRadius: 8, padding: "8px 10px" }}
       />
     );
   }
@@ -2407,7 +2526,15 @@ const TextFieldBlock: React.FC<{ node: RNode; env: ViewEnv; secure: boolean }> =
       type={secure ? "password" : "text"}
       value={value}
       placeholder={placeholder}
-      onChange={(event) => binding?.set(event.target.value)}
+      disabled={env.disabled}
+      onChange={(event) => {
+        if (!env.disabled) binding?.set(event.target.value);
+      }}
+      onKeyDown={(event) => {
+        if (event.key === "Enter" && !env.disabled && !event.nativeEvent.isComposing && submitActions.length > 0) {
+          for (const action of submitActions) action();
+        }
+      }}
       style={common}
     />
   );
@@ -2417,11 +2544,15 @@ const TextEditorBlock: React.FC<{ node: RNode; env: ViewEnv }> = ({ node, env })
   const binding = node.bindings?.find((b) => b.label === "text")?.binding;
   const value = typeof binding?.get() === "string" ? (binding.get() as string) : "";
   const inRow = env.axis === "horizontal";
+  const dark = env.colorScheme === "dark";
   return (
     <textarea
       className={inRow ? "flex-1 basis-0 min-w-0" : "w-full"}
       value={value}
-      onChange={(event) => binding?.set(event.target.value)}
+      disabled={env.disabled}
+      onChange={(event) => {
+        if (!env.disabled) binding?.set(event.target.value);
+      }}
       rows={5}
       style={{
         ...(inRow ? { flexGrow: 1, flexBasis: 0 } : { width: "100%" }),
@@ -2429,11 +2560,14 @@ const TextEditorBlock: React.FC<{ node: RNode; env: ViewEnv }> = ({ node, env })
         minWidth: 0,
         fontFamily: cssFontFamily(env.font),
         fontSize: env.font.size,
-        border: "1px solid rgba(60,60,67,0.29)",
+        color: env.color ?? (dark ? "#FFFFFF" : "#000000"),
+        background: dark ? "#1C1C1E" : "transparent",
+        border: `1px solid ${dark ? "rgba(84,84,88,0.65)" : "rgba(60,60,67,0.29)"}`,
         borderRadius: 8,
         padding: "8px 10px",
         resize: "none",
         outline: "none",
+        colorScheme: env.colorScheme,
       }}
     />
   );
@@ -2443,14 +2577,18 @@ const DatePickerBlock: React.FC<{ node: RNode; env: ViewEnv }> = ({ node, env })
   const binding = node.bindings?.find((b) => b.label === "selection")?.binding;
   const label = node.text ?? (typeof node.args[0]?.value === "string" ? node.args[0].value : "");
   const value = typeof binding?.get() === "string" ? (binding.get() as string) : "";
+  const dark = env.colorScheme === "dark";
   return (
     <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10, width: "100%" }}>
-      <span style={{ fontFamily: cssFontFamily(env.font), fontSize: env.font.size }}>{label}</span>
+      <span style={{ fontFamily: cssFontFamily(env.font), fontSize: env.font.size, color: env.color ?? (dark ? "#FFFFFF" : "#000000") }}>{label}</span>
       <input
         type="date"
         value={value.slice(0, 10)}
-        onChange={(event) => binding?.set(event.target.value)}
-        style={{ fontFamily: cssFontFamily(env.font), fontSize: env.font.size, color: env.tint, border: "none", background: "transparent", outline: "none" }}
+        disabled={env.disabled}
+        onChange={(event) => {
+          if (!env.disabled) binding?.set(event.target.value);
+        }}
+        style={{ fontFamily: cssFontFamily(env.font), fontSize: env.font.size, color: env.tint, border: "none", background: "transparent", outline: "none", colorScheme: env.colorScheme }}
       />
     </div>
   );
@@ -2460,14 +2598,17 @@ const ColorPickerBlock: React.FC<{ node: RNode; env: ViewEnv }> = ({ node, env }
   const binding = node.bindings?.find((b) => b.label === "selection")?.binding;
   const label = node.text ?? (typeof node.args[0]?.value === "string" ? node.args[0].value : "");
   const value = cssColor(binding?.get()) ?? "#007AFF";
-  void env;
+  const dark = env.colorScheme === "dark";
   return (
     <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10, width: "100%" }}>
-      <span style={{ fontFamily: cssFontFamily(env.font), fontSize: env.font.size }}>{label}</span>
+      <span style={{ fontFamily: cssFontFamily(env.font), fontSize: env.font.size, color: env.color ?? (dark ? "#FFFFFF" : "#000000") }}>{label}</span>
       <input
         type="color"
         value={value.startsWith("#") ? value : "#007AFF"}
-        onChange={(event) => binding?.set(event.target.value)}
+        disabled={env.disabled}
+        onChange={(event) => {
+          if (!env.disabled) binding?.set(event.target.value);
+        }}
         style={{ width: 28, height: 28, border: "none", background: "transparent", padding: 0, borderRadius: 999 }}
       />
     </div>
@@ -2479,15 +2620,16 @@ const ProgressBlock: React.FC<{ node: RNode; env: ViewEnv }> = ({ node, env }) =
   const total = node.args.find((a) => a.label === "total")?.value;
   const hasValue = typeof value === "number";
   const style = env.progressStyle ?? "automatic";
+  const dark = env.colorScheme === "dark";
 
   if (!hasValue && style !== "linear") {
-    return <Spinner />;
+    return <Spinner dark={dark} />;
   }
 
   const max = typeof total === "number" ? total : 1;
   const ratio = hasValue ? Math.max(0, Math.min(1, (value as number) / max)) : 0;
   return (
-    <div style={{ height: 4, width: "100%", minWidth: 80, background: "rgba(120,120,128,0.24)", borderRadius: 2, overflow: "hidden" }}>
+    <div style={{ height: 4, width: "100%", minWidth: 80, background: dark ? "rgba(120,120,128,0.36)" : "rgba(120,120,128,0.24)", borderRadius: 2, overflow: "hidden" }}>
       <div style={{ height: "100%", width: `${ratio * 100}%`, background: env.tint, borderRadius: 2, transition: "width 200ms ease" }} />
     </div>
   );
@@ -2518,14 +2660,14 @@ const GaugeBlock: React.FC<{ node: RNode; env: ViewEnv }> = ({ node, env }) => {
   );
 };
 
-const Spinner: React.FC = () => (
+const Spinner: React.FC<{ dark?: boolean }> = ({ dark = false }) => (
   <div
     style={{
       width: 20,
       height: 20,
       borderRadius: "50%",
-      border: "2px solid rgba(120,120,128,0.25)",
-      borderTopColor: "#8E8E93",
+      border: `2px solid ${dark ? "rgba(142,142,147,0.3)" : "rgba(120,120,128,0.25)"}`,
+      borderTopColor: dark ? "#AEAEB2" : "#8E8E93",
       animation: "swiftcanvas-spin 900ms linear infinite",
     }}
   />
@@ -2640,6 +2782,7 @@ const TabViewBlock: React.FC<{ node: RNode; env: ViewEnv }> = ({ node, env }) =>
   if (selectedIndex < 0) selectedIndex = Math.min(internal, Math.max(0, tabs.length - 1));
 
   const select = (index: number) => {
+    if (env.disabled) return;
     setInternal(index);
     if (binding) binding.set(tabs[index].tag);
   };
@@ -2668,8 +2811,9 @@ const TabViewBlock: React.FC<{ node: RNode; env: ViewEnv }> = ({ node, env }) =>
             <button
               key={tab.key}
               type="button"
+              disabled={env.disabled}
               onClick={() => select(index)}
-              className="flex cursor-pointer flex-col items-center justify-center gap-1"
+              className={`flex flex-col items-center justify-center gap-1 ${env.disabled ? "cursor-not-allowed" : "cursor-pointer"}`}
               style={{ flex: 1, background: "transparent", border: "none", padding: 0 }}
             >
               <SymbolView name={tab.icon} size={25} color={color} />
@@ -2689,8 +2833,11 @@ const DisclosureBlock: React.FC<{ node: RNode; env: ViewEnv }> = ({ node, env })
     <div style={{ width: "100%" }}>
       <button
         type="button"
-        onClick={() => setOpen((value) => !value)}
-        className="flex w-full cursor-pointer items-center justify-between"
+        disabled={env.disabled}
+        onClick={() => {
+          if (!env.disabled) setOpen((value) => !value);
+        }}
+        className={`flex w-full items-center justify-between ${env.disabled ? "cursor-not-allowed" : "cursor-pointer"}`}
         style={{ background: "transparent", border: "none", padding: 0, font: "inherit", color: env.tint, fontSize: env.font.size }}
       >
         <span>{title}</span>
@@ -2707,14 +2854,44 @@ const DisclosureBlock: React.FC<{ node: RNode; env: ViewEnv }> = ({ node, env })
 
 const LabeledContentBlock: React.FC<{ node: RNode; env: ViewEnv }> = ({ node, env }) => {
   const label = node.argNodes?.label;
+  const dark = env.colorScheme === "dark";
   return (
     <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12, width: "100%" }}>
-      <span style={{ fontFamily: cssFontFamily(env.font), fontSize: env.font.size, color: env.color ?? "#000" }}>
+      <span style={{ fontFamily: cssFontFamily(env.font), fontSize: env.font.size, color: env.color ?? (dark ? "#FFFFFF" : "#000000") }}>
         {label ? label.map((child, index) => <ViewNode key={index} node={child} env={env} />) : node.text}
       </span>
-      <span style={{ color: "rgba(60,60,67,0.6)", display: "flex", alignItems: "center", gap: 6 }}>
+      <span style={{ color: dark ? "rgba(235,235,245,0.6)" : "rgba(60,60,67,0.6)", display: "flex", alignItems: "center", gap: 6 }}>
         {renderChildren(node, env)}
       </span>
+    </div>
+  );
+};
+
+const GroupBoxBlock: React.FC<{ node: RNode; env: ViewEnv }> = ({ node, env }) => {
+  const dark = env.colorScheme === "dark";
+  const labelNodes = node.argNodes?.label;
+  const title = node.text ?? (typeof node.args[0]?.value === "string" ? node.args[0].value : undefined);
+  return (
+    <div
+      style={{
+        display: "flex",
+        flexDirection: "column",
+        gap: 8,
+        width: "100%",
+        padding: 16,
+        borderRadius: 10,
+        background: dark ? "#1C1C1E" : "#F2F2F7",
+        color: dark ? "#FFFFFF" : "#000000",
+      }}
+    >
+      {(labelNodes || title) && (
+        <div style={{ fontSize: 15, fontWeight: 600, color: env.color ?? (dark ? "#FFFFFF" : "#000000") }}>
+          {labelNodes ? labelNodes.map((child, index) => <ViewNode key={index} node={child} env={env} />) : title}
+        </div>
+      )}
+      <div style={{ display: "flex", flexDirection: "column", gap: 6, minWidth: 0 }}>
+        {renderChildren(node, { ...env, axis: "vertical" })}
+      </div>
     </div>
   );
 };
@@ -2723,11 +2900,12 @@ const ContentUnavailableBlock: React.FC<{ node: RNode; env: ViewEnv }> = ({ node
   const systemImage = node.args.find((a) => a.label === "systemImage")?.value;
   const title = node.text ?? (typeof node.args[0]?.value === "string" ? node.args[0].value : "");
   const description = typeof node.args[1]?.value === "string" ? node.args[1].value : undefined;
+  const dark = env.colorScheme === "dark";
   return (
     <div style={{ display: "flex", flexDirection: "column", alignItems: "center", gap: 8, padding: 32, textAlign: "center", width: "100%" }}>
       {typeof systemImage === "string" && <SymbolView name={systemImage} size={48} color="#8E8E93" />}
-      <span style={{ fontSize: 22, fontWeight: 600, color: "#000" }}>{title}</span>
-      {description && <span style={{ fontSize: 15, color: "rgba(60,60,67,0.6)" }}>{description}</span>}
+      <span style={{ fontSize: 22, fontWeight: 600, color: dark ? "#FFFFFF" : "#000000" }}>{title}</span>
+      {description && <span style={{ fontSize: 15, color: dark ? "rgba(235,235,245,0.6)" : "rgba(60,60,67,0.6)" }}>{description}</span>}
       <span style={{ display: "none" }}>{renderChildren(node, env)}</span>
     </div>
   );
@@ -2835,10 +3013,11 @@ const SheetView: React.FC<{ modal: ModalSpec; env: ViewEnv }> = ({ modal, env })
   const detent = modal.detents.length > 0 ? Math.max(...modal.detents) : 0.55;
   const dark = env.colorScheme === "dark";
   const sheetBg = dark ? "#1C1C1E" : "#FFFFFF";
+  const sheetColor = dark ? "#FFFFFF" : "#000000";
   if (modal.isFullScreen) {
     return (
-      <div style={{ position: "absolute", inset: 0, zIndex: 60, background: sheetBg, display: "flex", flexDirection: "column" }}>
-        <div className="min-h-0 flex-1 overflow-y-auto" style={{ flex: "1 1 0%", minHeight: 0, overflowY: "auto" }}>{modal.node && <ViewNode node={modal.node} env={env} />}</div>
+      <div style={{ position: "absolute", inset: 0, zIndex: 60, background: sheetBg, color: sheetColor, display: "flex", flexDirection: "column" }}>
+        <div className="min-h-0 flex-1 overflow-y-auto" style={{ flex: "1 1 0%", minHeight: 0, overflowY: "auto", display: "flex", flexDirection: "column" }}>{modal.node && <ViewNode node={modal.node} env={env} />}</div>
       </div>
     );
   }
@@ -2851,6 +3030,7 @@ const SheetView: React.FC<{ modal: ModalSpec; env: ViewEnv }> = ({ modal, env })
           position: "relative",
           height: `${Math.round(detent * 100)}%`,
           background: sheetBg,
+          color: sheetColor,
           borderTopLeftRadius: 12,
           borderTopRightRadius: 12,
           boxShadow: "0 -8px 40px rgba(0,0,0,0.3)",
@@ -2863,7 +3043,7 @@ const SheetView: React.FC<{ modal: ModalSpec; env: ViewEnv }> = ({ modal, env })
         <div style={{ height: 20, display: "flex", alignItems: "center", justifyContent: "center", flexShrink: 0 }}>
           <div style={{ width: 36, height: 5, borderRadius: 999, background: dark ? "rgba(235,235,245,0.3)" : "rgba(60,60,67,0.3)" }} />
         </div>
-        <div className="min-h-0 flex-1 overflow-y-auto" style={{ flex: "1 1 0%", minHeight: 0, overflowY: "auto" }}>{modal.node && <ViewNode node={modal.node} env={env} />}</div>
+        <div className="min-h-0 flex-1 overflow-y-auto" style={{ flex: "1 1 0%", minHeight: 0, overflowY: "auto", display: "flex", flexDirection: "column" }}>{modal.node && <ViewNode node={modal.node} env={env} />}</div>
       </div>
     </div>
   );
@@ -2906,7 +3086,7 @@ const AlertView: React.FC<{ modal: ModalSpec; env: ViewEnv }> = ({ modal, env })
                   action.action?.();
                   modal.dismiss();
                 }}
-                className="cursor-pointer active:bg-black/5"
+                className={`cursor-pointer ${dark ? "active:bg-white/10" : "active:bg-black/5"}`}
                 style={{
                   flex: horizontal ? 1 : undefined,
                   padding: "11px 16px",
@@ -2927,7 +3107,7 @@ const AlertView: React.FC<{ modal: ModalSpec; env: ViewEnv }> = ({ modal, env })
             <button
               type="button"
               onClick={modal.dismiss}
-              className="cursor-pointer active:bg-black/5"
+              className={`cursor-pointer ${dark ? "active:bg-white/10" : "active:bg-black/5"}`}
               style={{ width: "100%", padding: "11px 16px", fontSize: 17, fontWeight: 600, color: env.tint, background: "transparent", border: "none" }}
             >
               OK
@@ -2975,7 +3155,7 @@ const SwiftPreview: React.FC<SwiftPreviewProps> = ({
   const effectiveScheme: "light" | "dark" = screen.colorScheme ?? colorScheme;
   const dark = effectiveScheme === "dark";
 
-  React.useEffect(() => {
+  React.useLayoutEffect(() => {
     onColorSchemeChange?.(effectiveScheme);
   }, [effectiveScheme, onColorSchemeChange]);
 
@@ -2997,7 +3177,7 @@ const SwiftPreview: React.FC<SwiftPreviewProps> = ({
         <span className="text-[13px] font-medium" style={{ color: dark ? "#8E8E93" : "#6E6E73" }}>
           Preview paused
         </span>
-        <span className="text-[11px]" style={{ color: dark ? "#636366" : "#8E8E93" }}>
+        <span className="text-[11px]" style={{ color: dark ? "#8E8E93" : "#6E6E73" }}>
           Press Run or Resume to restart the app.
         </span>
       </div>
@@ -3021,7 +3201,7 @@ const SwiftPreview: React.FC<SwiftPreviewProps> = ({
         <span className="text-[13px] font-medium" style={{ color: dark ? "#AEAEB2" : "#3A3A3C" }}>
           No Preview Available
         </span>
-        <span className="text-[11px] leading-relaxed" style={{ color: dark ? "#636366" : "#8E8E93" }}>
+        <span className="text-[11px] leading-relaxed" style={{ color: dark ? "#8E8E93" : "#6E6E73" }}>
           {emptyMessage}
         </span>
       </div>
@@ -3053,6 +3233,7 @@ const SwiftPreview: React.FC<SwiftPreviewProps> = ({
         background: dark ? "#000000" : "#FFFFFF",
         fontFamily: FONT_STACK,
         color: dark ? "#FFFFFF" : "#000000",
+        colorScheme: effectiveScheme,
         WebkitFontSmoothing: "antialiased",
         userSelect: "none",
       }}
@@ -3080,6 +3261,8 @@ const SwiftPreview: React.FC<SwiftPreviewProps> = ({
             flex: "1 1 0%",
             minHeight: 0,
             overflowY: "auto",
+            display: "flex",
+            flexDirection: "column",
             paddingTop: showBar ? 0 : topInset,
             paddingBottom: bottomInset,
           }}

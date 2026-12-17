@@ -51,7 +51,8 @@ const InspectorPanel: React.FC<InspectorPanelProps> = ({
   onClose,
 }) => {
   const [tab, setTab] = React.useState<InspectorTab>("file");
-  const [targetMember, setTargetMember] = React.useState(true);
+  const [targetMembership, setTargetMembership] = React.useState<Record<string, boolean>>({});
+  const isTargetMember = node ? (targetMembership[node.id] ?? true) : true;
 
   const path = node ? findNodePath(tree, node.id) : [];
   const pathText = path.map((entry) => entry.name).join(" / ") || "—";
@@ -64,7 +65,7 @@ const InspectorPanel: React.FC<InspectorPanelProps> = ({
 
   return (
     <aside className="flex h-full w-[250px] shrink-0 flex-col border-l border-black/50 bg-[#242428]">
-      <div className="flex h-[36px] shrink-0 items-center justify-between border-b border-black/30 px-3">
+      <div className="flex h-[28px] shrink-0 items-center justify-between border-b border-black/30 bg-[#2a2a2e] px-3">
         <div className="flex items-center gap-1.5 text-[10px] font-semibold uppercase tracking-[0.07em] text-xcode-textDim">
           <svg viewBox="0 0 16 16" aria-hidden="true" className="h-3.5 w-3.5">
             <rect x="1.5" y="2" width="13" height="12" rx="1.7" fill="none" stroke="currentColor" strokeWidth="1" />
@@ -140,17 +141,24 @@ const InspectorPanel: React.FC<InspectorPanelProps> = ({
               )}
             </Section>
 
-            <Section title="Target Membership">
-              <label className="flex cursor-pointer items-center gap-2 text-[11px] text-xcode-text">
-                <input
-                  type="checkbox"
-                  checked={targetMember}
-                  onChange={(event) => setTargetMember(event.target.checked)}
-                  className="h-3.5 w-3.5 accent-[#0a84ff]"
-                />
-                SwiftCanvas
-              </label>
-            </Section>
+            {!isFolder && (
+              <Section title="Target Membership">
+                <label className="flex cursor-pointer items-center gap-2 text-[11px] text-xcode-text">
+                  <input
+                    type="checkbox"
+                    checked={isTargetMember}
+                    onChange={(event) =>
+                      setTargetMembership((prev) => ({
+                        ...prev,
+                        [node.id]: event.target.checked,
+                      }))
+                    }
+                    className="h-3.5 w-3.5 accent-[#0a84ff]"
+                  />
+                  SwiftCanvas
+                </label>
+              </Section>
+            )}
           </>
         ) : tab === "help" ? (
           <div className="space-y-3 p-3 text-[11px] leading-relaxed text-xcode-textDim">
@@ -167,7 +175,7 @@ const InspectorPanel: React.FC<InspectorPanelProps> = ({
             </div>
           </div>
         ) : (
-          <div className="space-y-3 p-3">
+          <div>
             <Section title="SwiftUI Preview">
               <Field label="Entry view" value={summary.entryName} />
               <Field label="State" value={`${summary.stateCount} declaration(s)`} />
@@ -191,7 +199,7 @@ const InspectorPanel: React.FC<InspectorPanelProps> = ({
                   summary.viewNames.map((name) => (
                     <span
                       key={name}
-                      className="rounded-[3px] border border-white/10 bg-black/20 px-1.5 py-0.5 text-[10px] text-xcode-textDim"
+                      className="rounded-[3px] border border-white/10 bg-black/20 px-1.5 py-0.5 text-[10px] text-xcode-text/85"
                     >
                       {name}
                     </span>

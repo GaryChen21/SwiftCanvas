@@ -35,6 +35,8 @@ export interface ISSimulatorProps {
 const BEZEL_PX = 14;
 const MIN_SCALE = 0.2;
 const MAX_SCALE = 1;
+const MIN_ZOOM = 0.25;
+const MAX_ZOOM = 1.25;
 
 /** iOS-style status bar indicators. */
 const StatusIcons: React.FC<{ color: string }> = ({ color }) => (
@@ -127,16 +129,27 @@ const ISSimulator: React.FC<ISSimulatorProps> = ({
   const stepZoom = (delta: number) => {
     setZoomOverride((prev) => {
       const next = Math.round(((prev ?? fitScale) + delta) * 100) / 100;
-      return Math.min(1.25, Math.max(0.25, next));
+      return Math.min(MAX_ZOOM, Math.max(MIN_ZOOM, next));
     });
   };
+
+  const handleColorSchemeChange = React.useCallback((next: "light" | "dark") => {
+    setEffectiveScheme((prev) => (prev === next ? prev : next));
+  }, []);
+
+  const canZoomOut = scale > MIN_ZOOM + 0.001;
+  const canZoomIn = scale < MAX_ZOOM - 0.001;
+  const statusBarHeight = hasDynamicIsland ? 54 : (device.safeTop || 20);
+  const focusRing = "focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/60";
 
   return (
     <div
       ref={canvasRef}
-      className="relative flex h-full w-full select-none flex-col items-center justify-center overflow-hidden px-5 pb-14 pt-5"
+      className="relative h-full w-full select-none overflow-hidden"
     >
-      <div className="flex flex-col items-center gap-2">
+      {/* Scrollable viewport: m-auto centers in fit mode while keeping top/left reachable when zoomed past the canvas. */}
+      <div className="flex h-full w-full overflow-auto px-5 pb-14 pt-5">
+        <div className="m-auto flex shrink-0 flex-col items-center gap-2">
         {/* Box that occupies the scaled size, keeping flex centering exact. */}
         <div
           className="relative shrink-0 transition-[width,height] duration-150"
@@ -185,7 +198,7 @@ const ISSimulator: React.FC<ISSimulatorProps> = ({
                     safeTop={safeTop}
                     safeBottom={safeBottom}
                     colorScheme={schemeOverride}
-                    onColorSchemeChange={setEffectiveScheme}
+                    onColorSchemeChange={handleColorSchemeChange}
                     emptyMessage={emptyMessage}
                   />
                 </div>
@@ -193,8 +206,10 @@ const ISSimulator: React.FC<ISSimulatorProps> = ({
                 {/* iOS status bar */}
                 {!landscape && (
                   <div
-                    className="pointer-events-none absolute inset-x-0 top-0 z-30 flex items-center justify-between px-7 text-[12px] font-semibold tracking-[-0.01em]"
-                    style={{ height: device.safeTop || 20, color: statusColor }}
+                    className={`pointer-events-none absolute inset-x-0 top-0 z-30 flex items-center justify-between font-semibold tracking-[-0.01em] ${
+                      hasDynamicIsland ? "px-7 text-[12px]" : "px-3 text-[11px]"
+                    }`}
+                    style={{ height: statusBarHeight, color: statusColor }}
                   >
                     <span>9:41</span>
                     <StatusIcons color={statusColor} />
@@ -204,9 +219,9 @@ const ISSimulator: React.FC<ISSimulatorProps> = ({
                 {/* Home indicator (devices with a home button do not have one) */}
                 {hasDynamicIsland && (
                   <div
-                    className={`pointer-events-none absolute bottom-[7px] left-1/2 z-30 h-[5px] w-[134px] -translate-x-1/2 rounded-full ${
-                      effectiveScheme === "dark" ? "bg-white/85" : "bg-black/85"
-                    }`}
+                    className={`pointer-events-none absolute bottom-[7px] left-1/2 z-30 h-[5px] -translate-x-1/2 rounded-full ${
+                      landscape ? "w-[209px]" : "w-[134px]"
+                    } ${effectiveScheme === "dark" ? "bg-white/85" : "bg-black/85"}`}
                   />
                 )}
 
@@ -232,17 +247,23 @@ const ISSimulator: React.FC<ISSimulatorProps> = ({
           <span className="text-[#8a8b90]">iOS 18.2 · {effectiveScheme === "dark" ? "Dark" : "Light"} · {zoom}%</span>
         </div>
       </div>
+      </div>
 
       {/* Xcode-style Canvas bottom bar */}
-      <div className="absolute bottom-3 left-1/2 z-20 flex -translate-x-1/2 items-center gap-0.5 rounded-full border border-black/15 bg-[#2c2c30]/90 px-1.5 py-1 text-[11px] text-[#dfdfe0] shadow-[0_8px_24px_rgba(0,0,0,0.3)] backdrop-blur-md">
+      <div
+        role="toolbar"
+        aria-label="Canvas controls"
+        className="absolute bottom-3 left-1/2 z-20 flex -translate-x-1/2 items-center gap-0.5 rounded-full border border-black/15 bg-[#2c2c30]/90 px-1.5 py-1 text-[11px] text-[#dfdfe0] shadow-[0_8px_24px_rgba(0,0,0,0.3)] backdrop-blur-md"
+      >
         {onToggleRun && (
           <button
             type="button"
             title={isRunning ? "Pause preview (Ctrl+.)" : "Resume preview (Ctrl+R)"}
             aria-label={isRunning ? "Pause preview" : "Resume preview"}
+            aria-pressed={isRunning}
             onClick={onToggleRun}
-            className={`flex h-6 w-6 items-center justify-center rounded-full transition-colors ${
-              isRunning ? "bg-[#0a84ff] text-white" : "text-[#9a9a9e] hover:bg-white/10 hover:text-white"
+            className={`flex h-6 w-6 items-center justify-center rounded-full transition-colors ${focusRing} ${
+              isRunning ? "bg-[#0a84ff] text-white hover:bg-[#0071e3]" : "text-[#9a9a9e] hover:bg-white/10 hover:text-white"
             }`}
           >
             {isRunning ? (
@@ -262,9 +283,10 @@ const ISSimulator: React.FC<ISSimulatorProps> = ({
           type="button"
           title={`Switch to ${schemeOverride === "light" ? "Dark" : "Light"} Appearance`}
           aria-label="Toggle iOS appearance"
+          aria-pressed={effectiveScheme === "dark"}
           onClick={() => setSchemeOverride((s) => (s === "light" ? "dark" : "light"))}
-          className={`flex h-6 w-6 items-center justify-center rounded-full transition-colors ${
-            effectiveScheme === "dark" ? "bg-white/15 text-white" : "text-[#9a9a9e] hover:bg-white/10 hover:text-white"
+          className={`flex h-6 w-6 items-center justify-center rounded-full transition-colors ${focusRing} ${
+            effectiveScheme === "dark" ? "bg-white/15 text-white hover:bg-white/25" : "text-[#9a9a9e] hover:bg-white/10 hover:text-white"
           }`}
         >
           <svg viewBox="0 0 14 14" aria-hidden="true" className="h-3.5 w-3.5">
@@ -277,9 +299,10 @@ const ISSimulator: React.FC<ISSimulatorProps> = ({
           type="button"
           title={landscape ? "Rotate to Portrait" : "Rotate to Landscape"}
           aria-label="Rotate device"
+          aria-pressed={landscape}
           onClick={() => setLandscape((v) => !v)}
-          className={`flex h-6 w-6 items-center justify-center rounded-full transition-colors ${
-            landscape ? "bg-white/15 text-white" : "text-[#9a9a9e] hover:bg-white/10 hover:text-white"
+          className={`flex h-6 w-6 items-center justify-center rounded-full transition-colors ${focusRing} ${
+            landscape ? "bg-white/15 text-white hover:bg-white/25" : "text-[#9a9a9e] hover:bg-white/10 hover:text-white"
           }`}
         >
           <svg viewBox="0 0 14 14" aria-hidden="true" className="h-3.5 w-3.5">
@@ -294,8 +317,9 @@ const ISSimulator: React.FC<ISSimulatorProps> = ({
           type="button"
           title="Zoom Out"
           aria-label="Zoom out"
+          disabled={!canZoomOut}
           onClick={() => stepZoom(-0.1)}
-          className="flex h-6 w-6 items-center justify-center rounded-full text-[#9a9a9e] hover:bg-white/10 hover:text-white"
+          className={`flex h-6 w-6 items-center justify-center rounded-full text-[#9a9a9e] transition-colors hover:bg-white/10 hover:text-white disabled:pointer-events-none disabled:opacity-40 ${focusRing}`}
         >
           -
         </button>
@@ -304,7 +328,7 @@ const ISSimulator: React.FC<ISSimulatorProps> = ({
           title="Zoom to Fit"
           aria-label="Zoom to fit"
           onClick={() => setZoomOverride(null)}
-          className="h-6 rounded-full px-1.5 text-[10px] tabular-nums text-[#dfdfe0] hover:bg-white/10"
+          className={`h-6 rounded-full px-1.5 text-[10px] tabular-nums text-[#dfdfe0] transition-colors hover:bg-white/10 ${focusRing}`}
         >
           {zoom}%
         </button>
@@ -312,8 +336,9 @@ const ISSimulator: React.FC<ISSimulatorProps> = ({
           type="button"
           title="Zoom In"
           aria-label="Zoom in"
+          disabled={!canZoomIn}
           onClick={() => stepZoom(0.1)}
-          className="flex h-6 w-6 items-center justify-center rounded-full text-[#9a9a9e] hover:bg-white/10 hover:text-white"
+          className={`flex h-6 w-6 items-center justify-center rounded-full text-[#9a9a9e] transition-colors hover:bg-white/10 hover:text-white disabled:pointer-events-none disabled:opacity-40 ${focusRing}`}
         >
           +
         </button>
